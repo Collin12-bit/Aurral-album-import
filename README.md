@@ -10,7 +10,11 @@ Import a whole album from a folder at once instead of importing each missing tra
 
 Multi-disc albums whose discs landed in separate folders, such as `CD 01` and `CD 03` side by side in a downloads folder, import in one go. From a disc folder that also holds another album's files, the plugin takes only the files named for this album's tracks. Track names are compared with and without catalog numbers, so a file named `07 Prometheus.flac` matches `Prometheus, op. 60`.
 
-Aurral takes an album download only when every track of its MusicBrainz release pairs with a file, with lengths within 2 seconds. When your rip's lengths differ on some tracks, Aurral goes on to search track by track. The plugin answers those searches too, from the file named for each track. Tracks that match import, and close ones wait in the review queue for you to approve. The same files show in **Manual search** on a track. When Aurral rejects files, the plugin's log lists each FLAC file's length and tags to compare with the release.
+Aurral takes an album download only when every track of its MusicBrainz release pairs with a file, with lengths within 2 seconds. When your rip's lengths differ on some tracks, Aurral goes on to search track by track. The plugin answers those searches too, from the file named for each track. Tracks that match import, and close ones wait in the review queue for you to approve. The same files show in **Manual search** on a track.
+
+Classical rips often tag the orchestra or performers as the artist, and Aurral turns down a file whose artist differs from the album's. For a file that sits in the album's folder, at the track's disc and number or under the album's name, the plugin tags its copy with the album's artist and keeps the file's own artists as performers. Such a copy is never hardlinked, and the file in your import folder is not changed.
+
+An album request only queues the tracks the Library lists for the album. **Import from folder** also requests each track of the release the Library doesn't list, as its download button would, so a whole extra disc comes in too. When Aurral rejects files, the plugin's log lists each FLAC file's length and tags to compare with the release.
 
 On an artist, **Import albums from folder** does the same for every incomplete album that has a matching folder. It runs in the background.
 

@@ -8,6 +8,8 @@
 //    track comes in at once instead of one manual import at a time.
 
 import { readdir, stat, mkdir, copyFile, link, open } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 
 const AUDIO = new Set([
@@ -293,6 +295,96 @@ export async function readFlacInfo(file) {
   }
 }
 
+// Copies a FLAC file with ARTIST and ALBUMARTIST set to `artist`, keeping the
+// file's own artists as PERFORMER. Classical rips often tag the orchestra as the
+// artist; Aurral checks a file's artist against the album's, so it would turn
+// the file down. Returns false, copying nothing, when `from` isn't a FLAC file.
+export async function copyWithArtist(from, to, artist) {
+  const handle = await open(from, "r");
+  const blocks = [];
+  let audioStart = 0;
+  try {
+    const head = Buffer.alloc(4);
+    await handle.read(head, 0, 4, 0);
+    if (head.toString("latin1") !== "fLaC") return false;
+    let pos = 4;
+    for (;;) {
+      const hdr = Buffer.alloc(4);
+      const { bytesRead } = await handle.read(hdr, 0, 4, pos);
+      if (bytesRead < 4) return false;
+      const size = hdr.readUIntBE(1, 3);
+      const body = Buffer.alloc(size);
+      await handle.read(body, 0, size, pos + 4);
+      blocks.push({ type: hdr[0] & 0x7f, body });
+      pos += 4 + size;
+      if (hdr[0] & 0x80) break;
+    }
+    audioStart = pos;
+  } finally {
+    await handle.close();
+  }
+
+  let vendor = Buffer.from("Album Folder Import");
+  let comments = [];
+  const old = blocks.find((b) => b.type === 4);
+  if (old) {
+    const body = old.body;
+    const vendorLength = body.readUInt32LE(0);
+    vendor = body.subarray(4, 4 + vendorLength);
+    let o = 4 + vendorLength;
+    const count = body.readUInt32LE(o);
+    o += 4;
+    for (let i = 0; i < count && o + 4 <= body.length; i++) {
+      const length = body.readUInt32LE(o);
+      comments.push(body.toString("utf8", o + 4, o + 4 + length));
+      o += 4 + length;
+    }
+  }
+  const keyOf = (comment) => comment.slice(0, comment.indexOf("=")).toUpperCase();
+  const valueOf = (comment) => comment.slice(comment.indexOf("=") + 1);
+  const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
+  const credited = comments.filter((c) => ["ARTIST", "ALBUMARTIST"].includes(keyOf(c))).map(valueOf);
+  comments = comments.filter((c) => !["ARTIST", "ALBUMARTIST"].includes(keyOf(c)));
+  for (const name of credited) {
+    if (name !== artist && !performers.has(name)) {
+      performers.add(name);
+      comments.push(`PERFORMER=${name}`);
+    }
+  }
+  comments.push(`ARTIST=${artist}`, `ALBUMARTIST=${artist}`);
+
+  const parts = [];
+  const u32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  parts.push(u32(vendor.length), vendor, u32(comments.length));
+  for (const c of comments) {
+    const text = Buffer.from(c, "utf8");
+    parts.push(u32(text.length), text);
+  }
+  const comment = { type: 4, body: Buffer.concat(parts) };
+  const kept = blocks.filter((b) => b.type !== 4);
+  kept.splice(old ? blocks.indexOf(old) : 1, 0, comment);
+
+  const header = [Buffer.from("fLaC", "latin1")];
+  kept.forEach((b, i) => {
+    const hdr = Buffer.alloc(4);
+    hdr.writeUIntBE(b.body.length, 1, 3);
+    hdr[0] = (i === kept.length - 1 ? 0x80 : 0) | b.type;
+    header.push(hdr, b.body);
+  });
+  const out = await open(to, "w");
+  try {
+    await out.write(Buffer.concat(header));
+  } finally {
+    await out.close();
+  }
+  await pipeline(createReadStream(from, { start: audioStart }), createWriteStream(to, { flags: "a" }));
+  return true;
+}
+
 function clock(ms) {
   if (ms == null) return "?";
   const s = Math.round(ms / 1000);
@@ -372,7 +464,48 @@ async function requestAlbum(api, libraryAlbumId) {
     artistName: info.artistName,
   };
   if (info.mbid) body.releaseMbid = info.mbid;
-  return callApi(api, "/library/albums/request", { method: "POST", body: JSON.stringify(body) });
+  const answer = await callApi(api, "/library/albums/request", { method: "POST", body: JSON.stringify(body) });
+  return { info, answer };
+}
+
+// An album request only queues the tracks the Library lists for the album. A
+// release track it doesn't list (an edition's extra disc, say) is requested on
+// its own, as its download button would.
+async function requestUnlistedTracks(api, info) {
+  const query = info.mbid ? `?release=${encodeURIComponent(info.mbid)}` : "";
+  const answer = await callApi(api, `/artists/release-group/${encodeURIComponent(info.releaseGroupMbid)}/tracks${query}`);
+  const release = Array.isArray(answer) ? answer : (answer?.tracks ?? []);
+  const rows = await callApi(api, `/library/tracks?albumId=${encodeURIComponent(info.id)}`);
+  const listed = Array.isArray(rows) ? rows : (rows?.tracks ?? []);
+  const places = new Set(listed.map((t) => `${t.discNumber ?? 1}-${t.trackNumber}`));
+  const mbids = new Set(listed.map((t) => t.mbid).filter(Boolean));
+  const unlisted = release.filter(
+    (t) => !(t.mbid && mbids.has(t.mbid)) && !places.has(`${t.discNumber ?? 1}-${t.trackNumber}`),
+  );
+  const requested = [];
+  const failed = [];
+  for (const t of unlisted) {
+    const body = {
+      artistName: info.artistName,
+      trackName: t.title ?? t.trackName,
+      albumName: info.title ?? info.albumName,
+      artistMbid: info.artistMbid,
+      albumMbid: info.releaseGroupMbid,
+      releaseMbid: info.mbid ?? t.releaseMbid ?? null,
+      trackMbid: t.mbid ?? t.id ?? null,
+      durationMs: t.length ?? null,
+      trackNumber: t.trackNumber ?? null,
+      discNumber: t.discNumber ?? null,
+      albumTrackCount: release.length,
+    };
+    try {
+      await callApi(api, "/library/downloads/track", { method: "POST", body: JSON.stringify(body) });
+      requested.push(body.trackName);
+    } catch (error) {
+      failed.push(`${body.trackName}: ${error.message}`);
+    }
+  }
+  return { requested, failed };
 }
 
 // ---------- the plugin ----------
@@ -407,10 +540,15 @@ export default {
 
       if (settings.previewOnly) return { message: `${found} Preview only is on, so nothing was imported.` };
 
-      const answer = await requestAlbum(api, album.id);
+      const { info, answer } = await requestAlbum(api, album.id);
       console.log(`requested album ${album.id} from ${describe(best, root)}: ${JSON.stringify(answer)?.slice(0, 500)}`);
+      const extra = await requestUnlistedTracks(api, info);
+      if (extra.requested.length) console.log(`requested ${extra.requested.length} tracks the album didn't list: ${extra.requested.join("; ")}`);
+      for (const failure of extra.failed) console.log(`couldn't request ${failure}`);
+      const total = missing.length + extra.requested.length;
+      const notes = extra.failed.length ? ` ${extra.failed.length} couldn't be requested: ${extra.failed.join("; ")}.` : "";
       return {
-        message: `${found} Aurral is importing the ${missing.length} missing tracks now; follow them on the album page.`,
+        message: `${found} Aurral is importing the ${total} missing tracks now; follow them on the album page.${notes}`,
       };
     },
 
@@ -439,8 +577,10 @@ export default {
           continue;
         }
         try {
-          await requestAlbum(api, entry.id);
+          const { info } = await requestAlbum(api, entry.id);
+          const extra = await requestUnlistedTracks(api, info);
           requested.push(entry.title);
+          for (const failure of extra.failed) failed.push(`${entry.title}: ${failure}`);
         } catch (error) {
           failed.push(`${entry.title}: ${error.message}`);
         }
@@ -483,15 +623,22 @@ export default {
         if (track.discNumber && disc === track.discNumber) rank += 1;
         if (track.durationMs && tags.ms) rank += Math.max(0, 1 - Math.abs(track.durationMs - tags.ms) / 30000);
         if (track.artist) rank += coverage(stripFeat(track.artist), `${tags.albumartist ?? ""} ${tags.artist ?? ""} ${folder.dir}`) * 0.5;
+        // A file in the album's own folder, at the track's place or under the
+        // album's name, stands for the requested track even when its artist tag
+        // names the performers: report and tag it with the album's artist.
+        const folderAlbum = tags.album ?? path.basename(isDisc(folder.dir) ? path.dirname(folder.dir) : folder.dir);
+        const sameAlbum = track.album && Math.max(coverage(folderAlbum, track.album), coverage(track.album, folderAlbum)) >= 0.6;
+        const samePlace = track.trackNumber && number === track.trackNumber && (!track.discNumber || !disc || disc === track.discNumber);
+        const claim = track.artist && (sameAlbum || samePlace) ? track.artist : null;
         results.push({
           rank,
           id: file,
           title: tags.title ?? path.parse(rel).name.replace(/^\d+[\s.-]*/, ""),
-          artist: tags.artist ?? tags.albumartist ?? track.artist ?? "Unknown",
+          artist: claim ?? tags.artist ?? tags.albumartist ?? track.artist ?? "Unknown",
           album: tags.album ?? path.basename(folder.dir),
           durationMs: tags.ms ?? null,
           format: path.extname(rel).slice(1).toLowerCase() || null,
-          data: { file },
+          data: claim ? { file, artist: claim } : { file },
         });
       }
       return results
@@ -505,6 +652,19 @@ export default {
       const file = path.resolve(String(result?.data?.file ?? ""));
       if (!inside(root, file)) throw new Error(`${file} is outside the import folder ${root}.`);
       const target = path.join(directory, path.basename(file));
+      const artist = result?.data?.artist ? String(result.data.artist) : null;
+      if (artist) {
+        let tagged = false;
+        try {
+          tagged = await copyWithArtist(file, target, artist);
+        } catch (error) {
+          throw new Error(`Couldn't copy ${file}: ${error.message}`);
+        }
+        if (tagged) {
+          console.log(`gave Aurral ${file}, tagged with artist ${artist}`);
+          return { path: path.basename(file) };
+        }
+      }
       if (settings.hardlink) {
         try {
           await link(file, target);
