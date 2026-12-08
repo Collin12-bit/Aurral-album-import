@@ -67,12 +67,39 @@ function albumNameScore(albumTitle, folderName) {
   return Math.max(0, cov - extra * 0.05);
 }
 
+// Catalog numbers ("op. 60", "BWV 988", "K. 525") are written many ways and
+// often left out of file names, so names are also compared without them.
+const CATALOG = /\b(?:op|opus|bwv|kv|k|d|hob|rv|woo|sz|bb|s|l|hwv|twv)\s*\d+[a-z]?(?:\s+no\s+\d+)?\b/g;
+function variants(text) {
+  const full = normalize(stripExtras(stripFeat(text)));
+  const bare = full.replace(CATALOG, " ").replace(/\s+/g, " ").trim();
+  return [...new Set([full, bare].filter((v) => v.length >= 3))];
+}
+
+function nameHas(name, title) {
+  return name.includes(` ${title} `);
+}
+
+// How the album's track names and a folder's file names agree: `share` and
+// `hits` count album tracks named by some file; `fileShare` is the part of the
+// folder's files that name an album track, which stays high for one disc of a
+// multi-disc album.
 function titleOverlap(trackTitles, fileNames) {
-  const titles = trackTitles.map((t) => normalize(stripExtras(stripFeat(t)))).filter(Boolean);
+  const titles = trackTitles.map(variants).filter((v) => v.length > 0);
   if (titles.length === 0) return null;
-  const names = fileNames.map((f) => ` ${normalize(path.parse(f).name)} `);
-  const hit = titles.filter((title) => names.some((name) => name.includes(` ${title} `)));
-  return { share: hit.length / titles.length, hits: hit.length };
+  const names = fileNames.map((f) => {
+    const n = normalize(path.parse(f).name);
+    return [` ${n} `, ` ${n.replace(CATALOG, " ").replace(/\s+/g, " ").trim()} `];
+  });
+  const matches = (title, name) => title.some((t) => name.some((n) => nameHas(n, t)));
+  const hits = titles.filter((title) => names.some((name) => matches(title, name))).length;
+  const named = fileNames.filter((_, i) => titles.some((title) => matches(title, names[i])));
+  return {
+    share: hits / titles.length,
+    hits,
+    fileShare: names.length ? named.length / names.length : 0,
+    named,
+  };
 }
 
 // ---------- finding album folders ----------
@@ -86,10 +113,17 @@ async function listDir(dir) {
 }
 
 // Every folder under root that holds audio files, as { dir, files }, where
-// files are relative to dir. Disc folders (CD1, Disc 2) join their parent.
+// files are relative to dir. Disc folders (CD1, Disc 2) join their parent,
+// except in a folder of albums, where "CD 01" next to "CD 02" may be different
+// albums' discs.
 export async function findAlbumFolders(root) {
   const found = new Map();
   let seen = 0;
+  const top = await listDir(root);
+  const topDirs = top.filter((e) => e.isDirectory() && !e.name.startsWith("."));
+  const rootIsAlbum =
+    top.some((e) => e.isFile() && AUDIO.has(path.extname(e.name).toLowerCase())) ||
+    (topDirs.length > 0 && topDirs.every((e) => DISC_DIR.test(e.name)));
   async function walk(dir, depth) {
     if (++seen > MAX_DIRS) return;
     const entries = await listDir(dir);
@@ -98,7 +132,9 @@ export async function findAlbumFolders(root) {
       .map((e) => e.name);
     if (audio.length > 0) {
       const base = path.basename(dir);
-      const albumDir = DISC_DIR.test(base) && dir !== root ? path.dirname(dir) : dir;
+      const parent = path.dirname(dir);
+      const rollUp = DISC_DIR.test(base) && dir !== root && (parent !== root || rootIsAlbum);
+      const albumDir = rollUp ? parent : dir;
       const prefix = albumDir === dir ? "" : `${base}/`;
       const entry = found.get(albumDir) ?? { dir: albumDir, files: [] };
       entry.files.push(...audio.map((name) => prefix + name));
@@ -126,28 +162,78 @@ function scoreFolder(album, folder, root) {
   const titles = titleOverlap((album.tracks ?? []).map((t) => t.title), folder.files);
   const overlap = titles?.share ?? null;
   const hits = titles?.hits ?? 0;
+  const fileShare = titles?.fileShare ?? 0;
+  const trackScore = Math.max(overlap ?? 0, fileShare * 0.9);
 
   let score =
     overlap === null
       ? nameScore * 0.65 + artistScore * 0.35
-      : nameScore * 0.45 + artistScore * 0.25 + overlap * 0.3;
+      : nameScore * 0.45 + artistScore * 0.25 + trackScore * 0.3;
   // The folder the admin points at directly is that album when the tracks agree.
-  if (folder.dir === root && (overlap ?? 0) >= 0.5 && hits >= 2) score = Math.max(score, 0.8);
+  if (folder.dir === root && (overlap >= 0.5 || fileShare >= 0.6) && hits >= 2) score = Math.max(score, 0.8);
 
   const confident =
     (nameScore >= 0.75 && (artistScore >= 0.5 || (overlap ?? 0) >= 0.4) && score >= 0.6) ||
     // Track names alone need several songs to agree: one shared title is
     // common between albums of the same artist.
-    ((overlap ?? 0) >= 0.6 && hits >= 3 && (artistScore >= 0.5 || nameScore >= 0.5));
-  return { score, confident, nameScore, artistScore, overlap };
+    ((overlap ?? 0) >= 0.6 && hits >= 3 && (artistScore >= 0.5 || nameScore >= 0.5)) ||
+    // Most of the folder's files are this album's tracks, such as one disc
+    // folder ("CD 01") of a box set, whatever the folder is called.
+    (fileShare >= 0.6 && hits >= 3) ||
+    (folder.dir === root && fileShare >= 0.6 && hits >= 2);
+  return { score, confident, nameScore, artistScore, overlap, fileShare, hits, named: titles?.named ?? [] };
 }
 
 export async function matchAlbum(root, album) {
+  return (await scoreFolders(root, album)).filter((m) => m.confident);
+}
+
+async function scoreFolders(root, album) {
   const folders = await findAlbumFolders(root);
   return folders
     .map((folder) => ({ folder, ...scoreFolder(album, folder, root) }))
-    .filter((m) => m.confident)
     .sort((a, b) => b.score - a.score);
+}
+
+const isDisc = (dir) => DISC_DIR.test(path.basename(dir));
+
+// The ways to import an album, best first. Each is a list of parts: a folder,
+// and either all its audio files or only the named ones. When an album's discs
+// sit in separate disc folders ("CD 01", "CD 03"), and maybe one shares a
+// folder with another album, the first plan takes every disc at once.
+export async function planImports(root, album) {
+  const scored = await scoreFolders(root, album);
+  const confident = scored.filter((m) => m.confident);
+  const plans = confident.slice(0, 5).map((m) => ({ parts: [{ dir: m.folder.dir, files: m.folder.files }], score: m.score }));
+
+  const discs = confident.filter((m) => isDisc(m.folder.dir));
+  if (discs.length > 0) {
+    const parent = path.dirname(discs[0].folder.dir);
+    const whole = discs.filter((m) => path.dirname(m.folder.dir) === parent);
+    // A disc folder that also holds another album gives only the files named
+    // for this album's tracks.
+    const partial = scored.filter(
+      (m) => !m.confident && isDisc(m.folder.dir) && path.dirname(m.folder.dir) === parent && m.hits >= 1 && m.named.length > 0,
+    );
+    if (whole.length + partial.length >= 2) {
+      const parts = [
+        ...whole.map((m) => ({ dir: m.folder.dir, files: m.folder.files })),
+        ...partial.map((m) => ({ dir: m.folder.dir, files: m.named })),
+      ].sort((a, b) => a.dir.localeCompare(b.dir, undefined, { numeric: true }));
+      plans.unshift({ parts, score: 1 });
+    }
+  }
+
+  // The folder pointed at holds this album among other music: take its tracks.
+  const self = scored.find((m) => m.folder.dir === root);
+  if (plans.length === 0 && self && self.hits >= 2 && self.named.length > 0) {
+    plans.push({ parts: [{ dir: root, files: self.named }], score: self.score });
+  }
+  return plans;
+}
+
+function fileCount(plan) {
+  return plan.parts.reduce((n, p) => n + p.files.length, 0);
 }
 
 // ---------- settings and helpers ----------
@@ -200,9 +286,10 @@ async function callApi(api, route, options = {}) {
   return body;
 }
 
-function describe(match, root) {
-  const rel = path.relative(root, match.folder.dir) || ".";
-  return `${rel} (${match.folder.files.length} files)`;
+function describe(plan, root) {
+  return plan.parts
+    .map((p) => `${path.relative(root, p.dir) || path.basename(p.dir)} (${p.files.length} file${p.files.length === 1 ? "" : "s"})`)
+    .join(" + ");
 }
 
 // Asks Aurral to fetch an album's missing tracks. With this plugin as the first
@@ -242,22 +329,23 @@ export default {
       const missing = album.tracks.filter((t) => !t.path);
       if (missing.length === 0) return { message: `${album.title} has every track already.` };
 
-      const matches = await matchAlbum(root, {
+      const plans = await planImports(root, {
         title: album.title,
         artist: album.artist,
         tracks: album.tracks.map((t) => ({ title: t.title })),
       });
-      if (matches.length === 0) {
+      if (plans.length === 0) {
         throw new Error(`No folder in ${root} looks like ${album.artist ?? "Unknown"} – ${album.title}.`);
       }
-      const best = matches[0];
-      const covered = missing.filter((t) => titleOverlap([t.title], best.folder.files)?.hits === 1).length;
-      const found = `Found ${describe(best, root)}; ${covered} of ${missing.length} missing tracks are named in it.`;
+      const best = plans[0];
+      const bestFiles = best.parts.flatMap((p) => p.files);
+      const covered = missing.filter((t) => titleOverlap([t.title], bestFiles)?.hits === 1).length;
+      const found = `Found ${describe(best, root)}; ${covered} of ${missing.length} missing tracks are named there.`;
 
       if (settings.previewOnly) return { message: `${found} Preview only is on, so nothing was imported.` };
 
       const answer = await requestAlbum(api, album.id);
-      console.log(`requested album ${album.id} from ${best.folder.dir}: ${JSON.stringify(answer)?.slice(0, 500)}`);
+      console.log(`requested album ${album.id} from ${describe(best, root)}: ${JSON.stringify(answer)?.slice(0, 500)}`);
       return {
         message: `${found} Aurral is importing the ${missing.length} missing tracks now; follow them on the album page.`,
       };
@@ -277,7 +365,8 @@ export default {
         const best = folders
           .map((folder) => ({ folder, ...scoreFolder(target, folder, root) }))
           .filter((m) => m.confident)
-          .sort((a, b) => b.score - a.score)[0];
+          .sort((a, b) => b.score - a.score)
+          .map((m) => ({ parts: [{ dir: m.folder.dir, files: m.folder.files }] }))[0];
         if (!best) {
           notFound.push(entry.title);
           continue;
@@ -308,45 +397,55 @@ export default {
   downloadSource: {
     async searchAlbum({ settings, album }) {
       const root = await importRoot(settings);
-      const matches = await matchAlbum(root, album);
-      return matches.slice(0, 5).map((m) => ({
-        id: m.folder.dir,
-        // The folder stands for the requested album, so report the album's own
+      const plans = await planImports(root, album);
+      return plans.slice(0, 5).map((plan) => ({
+        id: plan.parts.map((p) => p.dir).join("|"),
+        // The folders stand for the requested album, so report the album's own
         // names: folder names like "Artist - Album (1998) [FLAC]" would not match.
-        title: album.title ?? path.basename(m.folder.dir),
+        title: album.title ?? path.basename(plan.parts[0].dir),
         artist: album.artist ?? "Unknown",
-        trackCount: m.folder.files.length,
-        format: mainFormat(m.folder.files),
-        data: { folder: m.folder.dir },
+        trackCount: fileCount(plan),
+        format: mainFormat(plan.parts.flatMap((p) => p.files)),
+        data: { parts: plan.parts },
       }));
     },
 
     async downloadAlbum({ settings, result, directory }) {
       const root = await importRoot(settings);
-      const folder = path.resolve(String(result?.data?.folder ?? ""));
-      if (!inside(root, folder)) throw new Error(`${folder} is outside the import folder ${root}.`);
-      const entry = (await findAlbumFolders(folder)).find((f) => f.dir === folder);
-      if (!entry || entry.files.length === 0) throw new Error(`${folder} has no audio files any more.`);
+      // Older results carried one folder: take all its files.
+      const parts = result?.data?.parts ?? [{ dir: result?.data?.folder, files: null }];
+      const several = parts.length > 1;
 
       let linked = 0;
       let copied = 0;
-      for (const rel of entry.files) {
-        const from = path.join(folder, rel);
-        const to = path.join(directory, rel);
-        await mkdir(path.dirname(to), { recursive: true });
-        if (settings.hardlink) {
-          try {
-            await link(from, to);
-            linked++;
-            continue;
-          } catch {
-            // Different filesystems can't hardlink: copy instead.
+      for (const part of parts) {
+        const folder = path.resolve(String(part.dir ?? ""));
+        if (!inside(root, folder)) throw new Error(`${folder} is outside the import folder ${root}.`);
+        const entry = (await findAlbumFolders(folder)).find((f) => f.dir === folder);
+        const present = new Set(entry?.files ?? []);
+        const wanted = part.files ? part.files.filter((f) => present.has(f)) : [...present];
+        if (wanted.length === 0) throw new Error(`${folder} has none of the album's audio files any more.`);
+        // Keep each disc in its own folder so Aurral can tell the discs apart.
+        const into = several ? path.join(directory, path.basename(folder)) : directory;
+        for (const rel of wanted) {
+          const from = path.join(folder, rel);
+          const to = path.join(into, rel);
+          if (!inside(folder, from)) continue;
+          await mkdir(path.dirname(to), { recursive: true });
+          if (settings.hardlink) {
+            try {
+              await link(from, to);
+              linked++;
+              continue;
+            } catch {
+              // Different filesystems can't hardlink: copy instead.
+            }
           }
+          await copyFile(from, to);
+          copied++;
         }
-        await copyFile(from, to);
-        copied++;
       }
-      console.log(`gave Aurral ${entry.files.length} files from ${folder} (${linked} hardlinked, ${copied} copied)`);
+      console.log(`gave Aurral ${linked + copied} files from ${parts.map((p) => p.dir).join(", ")} (${linked} hardlinked, ${copied} copied)`);
     },
   },
 };

@@ -8,13 +8,15 @@ Import a whole album from a folder at once instead of importing each missing tra
 2. On an album with missing tracks, choose **Import from folder**. The plugin finds the folder that matches the album by its name, its artist, and the track names in its file names. Then it asks Aurral to fetch the album.
 3. The plugin is also a download source, first in line. It hands that folder's audio files to Aurral. Aurral matches each file to the album's tracks, checks it like any download, and files it in the Library. Files that don't match go to the review queue as usual.
 
+Multi-disc albums whose discs landed in separate folders, such as `CD 01` and `CD 03` side by side in a downloads folder, import in one go. From a disc folder that also holds another album's files, the plugin takes only the files named for this album's tracks. Track names are compared with and without catalog numbers, so a file named `07 Prometheus.flac` matches `Prometheus, op. 60`.
+
 On an artist, **Import albums from folder** does the same for every incomplete album that has a matching folder. It runs in the background.
 
 The import folder is only read. Files are copied, or hardlinked when **Hardlink instead of copying** is on. Turn on **Preview only** to see which folder each menu item would use without importing anything.
 
 ## Install
 
-In Aurral, open **Settings > Plugins**, paste `https://github.com/Collin12-bit/Aurral-album-import`, and install **Album Folder Import**. Set the import folder, select **Test**, and turn the plugin on. Keep its download source on, since the menu items rely on it.
+In Aurral, open **Settings > Plugins**, paste `https://github.com/Collin12-bit/Aurral-album-import`, and install **Album Folder Import**. Set the import folder, select **Test**, and turn the plugin on. Keep its download source on and first in the download source order, since the menu items rely on it.
 
 The import folder must be mounted in Aurral's container. The album must have a MusicBrainz match for Aurral to request it. For albums without one, use **Settings > Library > Import a folder**.
 
