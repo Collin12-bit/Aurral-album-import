@@ -7,7 +7,7 @@
 //  - menu actions that find the folder and request the album, so every missing
 //    track comes in at once instead of one manual import at a time.
 
-import { readdir, stat, mkdir, copyFile, link } from "node:fs/promises";
+import { readdir, stat, mkdir, copyFile, link, open } from "node:fs/promises";
 import path from "node:path";
 
 const AUDIO = new Set([
@@ -236,6 +236,69 @@ function fileCount(plan) {
   return plan.parts.reduce((n, p) => n + p.files.length, 0);
 }
 
+// ---------- reading FLAC tags, for the log ----------
+
+// Reads a FLAC file's length and its album, disc, track, and title tags, so the
+// log shows what Aurral will see when it pairs the files with the release.
+// Other formats return null.
+export async function readFlacInfo(file) {
+  if (path.extname(file).toLowerCase() !== ".flac") return null;
+  const handle = await open(file, "r");
+  try {
+    const head = Buffer.alloc(4);
+    await handle.read(head, 0, 4, 0);
+    if (head.toString("latin1") !== "fLaC") return null;
+    const info = {};
+    let pos = 4;
+    for (let block = 0; block < 64; block++) {
+      const hdr = Buffer.alloc(4);
+      const { bytesRead } = await handle.read(hdr, 0, 4, pos);
+      if (bytesRead < 4) break;
+      const last = (hdr[0] & 0x80) !== 0;
+      const type = hdr[0] & 0x7f;
+      const size = hdr.readUIntBE(1, 3);
+      if (type === 0 || type === 4) {
+        const body = Buffer.alloc(Math.min(size, 1 << 20));
+        await handle.read(body, 0, body.length, pos + 4);
+        if (type === 0 && body.length >= 18) {
+          const rate = (body[10] << 12) | (body[11] << 4) | (body[12] >> 4);
+          const samples = (body[13] & 0x0f) * 2 ** 32 + body.readUInt32BE(14);
+          if (rate > 0) info.ms = Math.round((samples / rate) * 1000);
+        } else if (type === 4) {
+          let o = 0;
+          const vendor = body.readUInt32LE(o);
+          o += 4 + vendor;
+          const count = body.readUInt32LE(o);
+          o += 4;
+          for (let i = 0; i < count && o + 4 <= body.length; i++) {
+            const len = body.readUInt32LE(o);
+            const text = body.toString("utf8", o + 4, Math.min(body.length, o + 4 + len));
+            o += 4 + len;
+            const eq = text.indexOf("=");
+            const key = text.slice(0, eq).toUpperCase();
+            if (["ALBUM", "ALBUMARTIST", "ARTIST", "DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_ALBUMID"].includes(key)) {
+              info[key.toLowerCase()] ??= text.slice(eq + 1);
+            }
+          }
+        }
+      }
+      pos += 4 + size;
+      if (last) break;
+    }
+    return info;
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+function clock(ms) {
+  if (ms == null) return "?";
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 // ---------- settings and helpers ----------
 
 async function importRoot(settings) {
@@ -443,6 +506,16 @@ export default {
           }
           await copyFile(from, to);
           copied++;
+        }
+        for (const rel of wanted) {
+          const tags = await readFlacInfo(path.join(folder, rel));
+          if (tags) {
+            console.log(
+              `${path.basename(folder)}/${rel}: ${clock(tags.ms)}, disc ${tags.discnumber ?? "-"}, track ${tags.tracknumber ?? "-"}, ` +
+                `title "${tags.title ?? "-"}", album "${tags.album ?? "-"}", album artist "${tags.albumartist ?? tags.artist ?? "-"}"` +
+                (tags.musicbrainz_albumid ? `, release ${tags.musicbrainz_albumid}` : ""),
+            );
+          }
         }
       }
       console.log(`gave Aurral ${linked + copied} files from ${parts.map((p) => p.dir).join(", ")} (${linked} hardlinked, ${copied} copied)`);
