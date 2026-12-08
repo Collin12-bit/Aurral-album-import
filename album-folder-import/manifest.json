@@ -1,0 +1,48 @@
+{
+  "id": "album-folder-import",
+  "name": "Album Folder Import",
+  "version": "1.0.0",
+  "api": 1,
+  "description": "Imports whole albums from a folder. Choose Import from folder on an album, and Aurral fills every missing track from the matching folder at once.",
+  "repository": "https://github.com/Collin12-bit/Aurral-album-import",
+  "uses": [
+    "Your import folder, read only",
+    "Aurral's API, to request the albums you import"
+  ],
+  "settings": [
+    {
+      "key": "importFolder",
+      "label": "Import folder",
+      "type": "text",
+      "required": true,
+      "placeholder": "/downloads/completed",
+      "help": "The folder that holds your albums, as Aurral's container sees it. It can be one album's folder, or a folder of albums up to four levels deep, like Artist/Album. Its files are never changed or removed."
+    },
+    {
+      "key": "hardlink",
+      "label": "Hardlink instead of copying",
+      "type": "boolean",
+      "required": false,
+      "help": "Saves space when the import folder is on the same drive as the Library. Aurral's tag changes then also show in the import folder's copy. Falls back to copying when a hardlink isn't possible."
+    },
+    {
+      "key": "previewOnly",
+      "label": "Preview only",
+      "type": "boolean",
+      "required": false,
+      "help": "The menu items only say which folder they would import from, and import nothing."
+    }
+  ],
+  "test": true,
+  "actions": [
+    { "id": "import-album", "label": "Import from folder", "target": "album", "admin": true },
+    { "id": "import-artist", "label": "Import albums from folder", "target": "artist", "admin": true, "background": true }
+  ],
+  "events": [],
+  "priority": 1,
+  "downloadSource": { "albums": true, "tracks": false },
+  "importList": null,
+  "radio": false,
+  "schedule": null,
+  "apiAccess": true
+}
