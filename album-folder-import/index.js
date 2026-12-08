@@ -458,6 +458,70 @@ export default {
   },
 
   downloadSource: {
+    // One track: the files in the import folder named for it. Aurral checks
+    // each one's length and tags, and a file that is close but not exact goes
+    // to the review queue instead of failing the whole album.
+    async search({ settings, track }) {
+      const root = await importRoot(settings);
+      if (!track?.title) return [];
+      const folders = await findAlbumFolders(root);
+      const candidates = [];
+      for (const folder of folders) {
+        for (const rel of folder.files) {
+          if (titleOverlap([track.title], [rel])?.hits === 1) candidates.push({ folder, rel });
+        }
+      }
+      const results = [];
+      for (const { folder, rel } of candidates.slice(0, 200)) {
+        const file = path.join(folder.dir, rel);
+        const tags = (await readFlacInfo(file)) ?? {};
+        const disc = parseInt(tags.discnumber ?? "", 10) || (isDisc(folder.dir) ? parseInt(path.basename(folder.dir).replace(/\D+/g, ""), 10) || null : null);
+        const number = parseInt(tags.tracknumber ?? "", 10) || parseInt(path.basename(rel), 10) || null;
+        let rank = 0;
+        if (track.album) rank += coverage(tags.album ?? path.basename(folder.dir), track.album) + coverage(track.album, tags.album ?? path.basename(folder.dir));
+        if (track.trackNumber && number === track.trackNumber) rank += 1;
+        if (track.discNumber && disc === track.discNumber) rank += 1;
+        if (track.durationMs && tags.ms) rank += Math.max(0, 1 - Math.abs(track.durationMs - tags.ms) / 30000);
+        if (track.artist) rank += coverage(stripFeat(track.artist), `${tags.albumartist ?? ""} ${tags.artist ?? ""} ${folder.dir}`) * 0.5;
+        results.push({
+          rank,
+          id: file,
+          title: tags.title ?? path.parse(rel).name.replace(/^\d+[\s.-]*/, ""),
+          artist: tags.artist ?? tags.albumartist ?? track.artist ?? "Unknown",
+          album: tags.album ?? path.basename(folder.dir),
+          durationMs: tags.ms ?? null,
+          format: path.extname(rel).slice(1).toLowerCase() || null,
+          data: { file },
+        });
+      }
+      return results
+        .sort((a, b) => b.rank - a.rank)
+        .slice(0, 10)
+        .map(({ rank, ...result }) => result);
+    },
+
+    async download({ settings, result, directory }) {
+      const root = await importRoot(settings);
+      const file = path.resolve(String(result?.data?.file ?? ""));
+      if (!inside(root, file)) throw new Error(`${file} is outside the import folder ${root}.`);
+      const target = path.join(directory, path.basename(file));
+      if (settings.hardlink) {
+        try {
+          await link(file, target);
+          return { path: path.basename(file) };
+        } catch {
+          // Different filesystems can't hardlink: copy instead.
+        }
+      }
+      try {
+        await copyFile(file, target);
+      } catch {
+        throw new Error(`${file} is no longer in the import folder.`);
+      }
+      console.log(`gave Aurral ${file}`);
+      return { path: path.basename(file) };
+    },
+
     async searchAlbum({ settings, album }) {
       const root = await importRoot(settings);
       const plans = await planImports(root, album);

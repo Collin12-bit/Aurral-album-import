@@ -10,6 +10,8 @@ Import a whole album from a folder at once instead of importing each missing tra
 
 Multi-disc albums whose discs landed in separate folders, such as `CD 01` and `CD 03` side by side in a downloads folder, import in one go. From a disc folder that also holds another album's files, the plugin takes only the files named for this album's tracks. Track names are compared with and without catalog numbers, so a file named `07 Prometheus.flac` matches `Prometheus, op. 60`.
 
+Aurral takes an album download only when every track of its MusicBrainz release pairs with a file, with lengths within 2 seconds. When your rip's lengths differ on some tracks, Aurral goes on to search track by track. The plugin answers those searches too, from the file named for each track. Tracks that match import, and close ones wait in the review queue for you to approve. The same files show in **Manual search** on a track. When Aurral rejects files, the plugin's log lists each FLAC file's length and tags to compare with the release.
+
 On an artist, **Import albums from folder** does the same for every incomplete album that has a matching folder. It runs in the background.
 
 The import folder is only read. Files are copied, or hardlinked when **Hardlink instead of copying** is on. Turn on **Preview only** to see which folder each menu item would use without importing anything.
