@@ -1,0 +1,162 @@
+// Run with: node --test test/
+// Builds small import folders in a temporary directory and calls the plugin
+// the way Aurral does. Needs no packages and no audio tools.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess } from "../album-folder-import/index.js";
+
+const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
+const settings = { importFolder: root };
+
+function put(rel, bytes = Buffer.from("not really audio")) {
+  const file = path.join(root, rel);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, bytes);
+  return file;
+}
+
+// A minimal MP3: an ID3v2.3 tag and one MPEG-1 Layer III frame header.
+function mp3({ title, artist, album, track, lengthMs }) {
+  const frame = (id, text) => {
+    const body = Buffer.concat([Buffer.from([3]), Buffer.from(text, "utf8")]);
+    const head = Buffer.alloc(10);
+    head.write(id, 0, "latin1");
+    head.writeUInt32BE(body.length, 4);
+    return Buffer.concat([head, body]);
+  };
+  const frames = Buffer.concat([
+    frame("TIT2", title),
+    frame("TPE1", artist),
+    frame("TALB", album),
+    frame("TRCK", String(track)),
+    ...(lengthMs ? [frame("TLEN", String(lengthMs))] : []),
+  ]);
+  const size = frames.length;
+  const header = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, (size >> 21) & 0x7f, (size >> 14) & 0x7f, (size >> 7) & 0x7f, size & 0x7f]);
+  const audio = Buffer.alloc(4000);
+  audio.set([0xff, 0xfb, 0x90, 0x64]); // 128 kbps, 44.1 kHz
+  return Buffer.concat([header, frames, audio]);
+}
+
+// A minimal FLAC: STREAMINFO and a Vorbis comment block.
+function flac(tags, seconds = 3) {
+  const info = Buffer.alloc(34);
+  const rate = 44100;
+  const samples = rate * seconds;
+  info[10] = (rate >> 12) & 0xff;
+  info[11] = (rate >> 4) & 0xff;
+  info[12] = (rate & 0x0f) << 4;
+  info.writeUInt32BE(samples, 14);
+  const vendor = Buffer.from("test");
+  const entries = Object.entries(tags).map(([k, v]) => Buffer.from(`${k}=${v}`, "utf8"));
+  const u32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const comment = Buffer.concat([u32(vendor.length), vendor, u32(entries.length), ...entries.flatMap((e) => [u32(e.length), e])]);
+  const block = (type, body, last) => {
+    const h = Buffer.alloc(4);
+    h.writeUIntBE(body.length, 1, 3);
+    h[0] = (last ? 0x80 : 0) | type;
+    return Buffer.concat([h, body]);
+  };
+  return Buffer.concat([Buffer.from("fLaC"), block(0, info, false), block(4, comment, true), Buffer.alloc(64)]);
+}
+
+const titles = ["Home for Christmas", "Under My Tree", "I Never Knew the Meaning of Christmas", "Merry Christmas, Happy Holidays"];
+titles.forEach((t, i) => put(`*NSYNC/NSYNC - Home For Christmas (1998) [FLAC]/0${i + 1} - ${t}.flac`, flac({ TITLE: t, ARTIST: "*NSYNC", ALBUM: "Home for Christmas", TRACKNUMBER: i + 1 })));
+for (const d of [1, 2]) for (const i of [1, 2]) put(`Pink Floyd - The Wall/CD${d}/0${i} - Wall Song ${d}${i}.flac`);
+put("Pink Floyd - The Wall Live/01 - In the Flesh.flac");
+put("Marvin Sapp/Here I Am (2010)/Marvin Sapp - Here I Am - 06 - Wait.mp3", mp3({ title: "Wait", artist: "Marvin Sapp", album: "Here I Am", track: 6, lengthMs: 351000 }));
+put("Phil Wickham/I Believe/01-06 Wait.mp3", mp3({ title: "Wait", artist: "Phil Wickham", album: "I Believe", track: 6 }));
+put("Argerich/01 Concerto I.flac", Buffer.alloc(1000));
+put("Argerich/01 Concerto I_639315874050506048.flac", Buffer.alloc(10)); // a cut-short retry
+put("Argerich/02 Concerto II_639315874050506049.flac", Buffer.alloc(1000));
+put("2012 - Piano Concerto no. 1/01-01 (TCHAIKOVSKY) Piano Concerto no. 1 in B-flat minor, op. 23_ I. Allegro non troppo.flac");
+put("2012 - Piano Concerto no. 1/01-02 (TCHAIKOVSKY) Piano Concerto no. 1 in B-flat minor, op. 23_ II. Andantino semplice.flac");
+put("2012 - Piano Concerto no. 1/01-05 (Frédéric Chopin) Barcarolle, op. 60.flac");
+put("2012 - Piano Concerto no. 1/01-06 (Franz Schubert) Erlkönig.flac");
+put("Beethoven - Sinfonie Nr. 5/1. Sinfonie Nr. 5 c-moll - Allegro con brio.flac");
+put("Beethoven - Sinfonie Nr. 5/2. Sinfonie Nr. 5 c-moll - Andante con moto.flac");
+put("Beethoven - Sinfonie Nr. 5/3. Sinfonie Nr. 5 c-moll - Allegro.flac");
+
+const tracks = (names) => names.map((title, i) => ({ title, trackNumber: i + 1, discNumber: 1, durationMs: null }));
+const searchAlbum = (album) => plugin.downloadSource.searchAlbum({ settings, album, upgrade: null });
+const search = (track) => plugin.downloadSource.search({ settings, track: { discNumber: 1, durationMs: null, ...track }, upgrade: null });
+
+test("finds an Artist/Album folder and copies its files", async () => {
+  const album = { artist: "*NSYNC", title: "Home for Christmas", tracks: tracks(titles) };
+  const [best] = await searchAlbum(album);
+  assert.equal(best.title, "Home for Christmas");
+  assert.equal(best.trackCount, 4);
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
+  assert.equal(readdirSync(directory).length, 4);
+});
+
+test("joins disc folders and skips a folder with fewer files than the release", async () => {
+  const album = { artist: "Pink Floyd", title: "The Wall", tracks: [1, 2].flatMap((d) => [1, 2].map((i) => ({ title: `Wall Song ${d}${i}`, trackNumber: i, discNumber: d }))) };
+  const results = await searchAlbum(album);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].trackCount, 4);
+});
+
+test("keeps one file of each slskd retry, the largest", async () => {
+  const folder = (await findAlbumFolders(root)).find((f) => f.dir.endsWith("Argerich"));
+  assert.deepEqual(folder.files, ["01 Concerto I.flac", "02 Concerto II_639315874050506049.flac"]);
+});
+
+test("doesn't take another composer's album with the same name", async () => {
+  const album = {
+    artist: "Frédéric Chopin",
+    title: "Piano Concerto No. 1",
+    tracks: tracks(["Piano Concerto no. 1 in E minor, op. 11: I. Allegro maestoso", "Piano Concerto no. 1 in E minor, op. 11: II. Romance. Larghetto", "Piano Concerto no. 1 in E minor, op. 11: III. Rondo. Vivace"]),
+  };
+  assert.deepEqual(await searchAlbum(album), []);
+});
+
+test("matches a composer by surname and translated track names", async () => {
+  const album = {
+    artist: "Ludwig van Beethoven",
+    title: "Sinfonie Nr. 5",
+    tracks: tracks(["Symphony no. 5 in C minor, op. 67: I. Allegro con brio", "Symphony no. 5 in C minor, op. 67: II. Andante con moto", "Symphony no. 5 in C minor, op. 67: III. Allegro"]),
+  };
+  const [best] = await searchAlbum(album);
+  assert.ok(best?.id.endsWith("Beethoven - Sinfonie Nr. 5"));
+});
+
+test("track search reports each file's own artist", async () => {
+  const results = await search({ artist: "Marvin Sapp", title: "Wait", album: "Here I Am", trackNumber: 6 });
+  assert.equal(results[0].artist, "Marvin Sapp");
+  assert.equal(results[0].durationMs, 351000);
+  const other = results.find((r) => r.id.includes("Phil Wickham"));
+  assert.equal(other.artist, "Phil Wickham");
+  assert.equal(other.data.artist, undefined, "another artist's file must not be retagged");
+});
+
+test("reads MP3 and FLAC tags", async () => {
+  const info = await readInfo(path.join(root, "Marvin Sapp/Here I Am (2010)/Marvin Sapp - Here I Am - 06 - Wait.mp3"));
+  assert.equal(info.title, "Wait");
+  assert.equal(info.album, "Here I Am");
+  const nsync = await readInfo(path.join(root, "*NSYNC/NSYNC - Home For Christmas (1998) [FLAC]/02 - Under My Tree.flac"));
+  assert.equal(nsync.title, "Under My Tree");
+  assert.equal(nsync.ms, 3000);
+});
+
+test("parses file and folder names", () => {
+  assert.deepEqual(parseFileName("01-07 Wait.mp3"), { disc: 1, number: 7, title: "Wait" });
+  assert.deepEqual(parseFileName("Marvin Sapp - Here I Am - 06 - Wait.mp3"), { disc: null, number: 6, title: "Wait" });
+  assert.deepEqual(parseFileName("11. Lovin', Touchin', Squeezin'_639299225665321700.flac"), { disc: null, number: 11, title: "Lovin', Touchin', Squeezin'" });
+  const dir = path.join(root, "*NSYNC/NSYNC - Home For Christmas (1998) [FLAC]");
+  assert.deepEqual(folderGuess(root, dir, "01 - x.flac"), { artist: "*NSYNC", album: "Home For Christmas" });
+});
+
+test("Test names the folders it found", async () => {
+  const { message } = await plugin.test({ settings });
+  assert.match(message, /Found \d+ album folders/);
+  assert.match(message, /Marvin Sapp\/Here I Am \(2010\)/);
+});

@@ -114,6 +114,41 @@ async function listDir(dir) {
   }
 }
 
+// slskd saves a file it already has as "Name_639315828204239346.flac", so a
+// track downloaded again sits next to its earlier tries, which may be cut
+// short. Keep one file of each name: the largest, then the newest.
+const RETRY_SUFFIX = /_\d{15,}(?=\.[^.]+$)/;
+export function baseName(name) {
+  return name.replace(RETRY_SUFFIX, "");
+}
+
+async function dropRetryCopies(dir, names) {
+  const groups = new Map();
+  for (const name of names) {
+    const key = baseName(name).toLowerCase();
+    groups.set(key, [...(groups.get(key) ?? []), name]);
+  }
+  const kept = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      kept.push(group[0]);
+      continue;
+    }
+    const sized = [];
+    for (const name of group) {
+      try {
+        const info = await stat(path.join(dir, name));
+        sized.push({ name, size: info.size, time: info.mtimeMs });
+      } catch {
+        // Gone since the folder was listed.
+      }
+    }
+    sized.sort((a, b) => b.size - a.size || b.time - a.time);
+    if (sized[0]) kept.push(sized[0].name);
+  }
+  return kept;
+}
+
 // Every folder under root that holds audio files, as { dir, files }, where
 // files are relative to dir. Disc folders (CD1, Disc 2) join their parent,
 // except in a folder of albums, where "CD 01" next to "CD 02" may be different
@@ -129,10 +164,11 @@ export async function findAlbumFolders(root) {
   async function walk(dir, depth) {
     if (++seen > MAX_DIRS) return;
     const entries = await listDir(dir);
-    const audio = entries
+    let audio = entries
       .filter((e) => e.isFile() && AUDIO.has(path.extname(e.name).toLowerCase()) && !e.name.startsWith("."))
       .map((e) => e.name);
     if (audio.length > 0) {
+      audio = await dropRetryCopies(dir, audio);
       const base = path.basename(dir);
       const parent = path.dirname(dir);
       const rollUp = DISC_DIR.test(base) && dir !== root && (parent !== root || rootIsAlbum);
@@ -154,13 +190,31 @@ export async function findAlbumFolders(root) {
   return [...found.values()];
 }
 
+// Words that say nothing about what a file holds.
+const FILLER = new Set(["track", "tracks", "audio", "cd", "disc", "disk", "side", "title", "untitled", "flac", "mp3", "remaster", "remastered", "version", "mono", "stereo", "bonus"]);
+
+// The share of the words in a folder's file names that also appear in the
+// album's title, artist, or track titles; null when the names have no words.
+function fileWordShare(album, files) {
+  const have = new Set(
+    files.flatMap((f) => tokens(path.parse(baseName(f)).name)).filter((t) => t.length > 2 && !/^\d+$/.test(t) && !/^[ivxl]+$/.test(t) && !FILLER.has(t)),
+  );
+  if (have.size === 0) return null;
+  const known = new Set(tokens([album.title, album.artist, ...(album.tracks ?? []).map((t) => t.title)].join(" ")));
+  return [...have].filter((t) => known.has(t)).length / have.size;
+}
+
 function scoreFolder(album, folder, root) {
   const base = path.basename(folder.dir);
   const parent = folder.dir === root ? "" : path.basename(path.dirname(folder.dir));
   const nameScore = Math.max(albumNameScore(album.title, base), albumNameScore(album.title, `${parent} ${base}`) * 0.9);
   const artist = stripFeat(album.artist ?? "");
   const context = `${parent} ${base} ${folder.files.join(" ")}`;
-  const artistScore = artist ? coverage(artist, context) : 0.5;
+  // Folders often name a composer or person by surname alone ("Beethoven -
+  // Sinfonie Nr. 5" for Ludwig van Beethoven).
+  const surname = tokens(artist).at(-1);
+  const bySurname = surname && surname.length >= 4 && tokens(artist).length >= 2 && new Set(tokens(context)).has(surname) ? 0.6 : 0;
+  const artistScore = artist ? Math.max(coverage(artist, context), bySurname) : 0.5;
   const titles = titleOverlap((album.tracks ?? []).map((t) => t.title), folder.files);
   const overlap = titles?.share ?? null;
   const hits = titles?.hits ?? 0;
@@ -183,7 +237,21 @@ function scoreFolder(album, folder, root) {
     // folder ("CD 01") of a box set, whatever the folder is called.
     (fileShare >= 0.6 && hits >= 3) ||
     (folder.dir === root && fileShare >= 0.6 && hits >= 2);
-  return { score, confident, nameScore, artistScore, overlap, fileShare, hits, named: titles?.named ?? [] };
+  // The files are named, but for none of the album's tracks: when their words
+  // are mostly not the album's either, the folder is another album with a
+  // similar name, like another composer's "Piano Concerto No. 1".
+  const words = fileWordShare(album, folder.files);
+  const otherMusic = (album.tracks?.length ?? 0) >= 3 && hits === 0 && words !== null && words < 0.5;
+  return {
+    score,
+    confident: confident && !otherMusic,
+    nameScore,
+    artistScore,
+    overlap,
+    fileShare,
+    hits,
+    named: titles?.named ?? [],
+  };
 }
 
 export async function matchAlbum(root, album) {
@@ -238,61 +306,285 @@ function fileCount(plan) {
   return plan.parts.reduce((n, p) => n + p.files.length, 0);
 }
 
-// ---------- reading FLAC tags, for the log ----------
+// ---------- reading tags ----------
 
-// Reads a FLAC file's length and its album, disc, track, and title tags, so the
-// log shows what Aurral will see when it pairs the files with the release.
-// Other formats return null.
-export async function readFlacInfo(file) {
-  if (path.extname(file).toLowerCase() !== ".flac") return null;
-  const handle = await open(file, "r");
+const TAG_KEYS = ["ALBUM", "ALBUMARTIST", "ARTIST", "DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_ALBUMID"];
+
+// Reads a file's length and its album, artist, disc, track, and title tags from
+// FLAC, MP3 (ID3v2), or MP4/M4A files. Returns null for other formats or when
+// the file can't be read.
+export async function readInfo(file) {
+  const ext = path.extname(file).toLowerCase();
+  let handle;
   try {
-    const head = Buffer.alloc(4);
-    await handle.read(head, 0, 4, 0);
-    if (head.toString("latin1") !== "fLaC") return null;
-    const info = {};
-    let pos = 4;
-    for (let block = 0; block < 64; block++) {
-      const hdr = Buffer.alloc(4);
-      const { bytesRead } = await handle.read(hdr, 0, 4, pos);
-      if (bytesRead < 4) break;
-      const last = (hdr[0] & 0x80) !== 0;
-      const type = hdr[0] & 0x7f;
-      const size = hdr.readUIntBE(1, 3);
-      if (type === 0 || type === 4) {
-        const body = Buffer.alloc(Math.min(size, 1 << 20));
-        await handle.read(body, 0, body.length, pos + 4);
-        if (type === 0 && body.length >= 18) {
-          const rate = (body[10] << 12) | (body[11] << 4) | (body[12] >> 4);
-          const samples = (body[13] & 0x0f) * 2 ** 32 + body.readUInt32BE(14);
-          if (rate > 0) info.ms = Math.round((samples / rate) * 1000);
-        } else if (type === 4) {
-          let o = 0;
-          const vendor = body.readUInt32LE(o);
-          o += 4 + vendor;
-          const count = body.readUInt32LE(o);
-          o += 4;
-          for (let i = 0; i < count && o + 4 <= body.length; i++) {
-            const len = body.readUInt32LE(o);
-            const text = body.toString("utf8", o + 4, Math.min(body.length, o + 4 + len));
-            o += 4 + len;
-            const eq = text.indexOf("=");
-            const key = text.slice(0, eq).toUpperCase();
-            if (["ALBUM", "ALBUMARTIST", "ARTIST", "DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_ALBUMID"].includes(key)) {
-              info[key.toLowerCase()] ??= text.slice(eq + 1);
-            }
-          }
-        }
-      }
-      pos += 4 + size;
-      if (last) break;
-    }
-    return info;
+    handle = await open(file, "r");
+  } catch {
+    return null;
+  }
+  try {
+    if (ext === ".flac") return await readFlac(handle);
+    if (ext === ".mp3") return await readMp3(handle);
+    if ([".m4a", ".mp4", ".alac", ".aac"].includes(ext)) return await readMp4(handle);
+    return null;
   } catch {
     return null;
   } finally {
     await handle.close();
   }
+}
+
+// Kept for the log lines and older callers.
+export const readFlacInfo = readInfo;
+
+async function readAt(handle, position, length) {
+  const buffer = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buffer, 0, length, position);
+  return buffer.subarray(0, bytesRead);
+}
+
+async function readFlac(handle) {
+  let pos = 0;
+  // Some taggers put an ID3 tag in front of the FLAC stream.
+  const id3 = await readAt(handle, 0, 10);
+  if (id3.length === 10 && id3.toString("latin1", 0, 3) === "ID3") {
+    pos = 10 + synchsafe(id3, 6) + (id3[5] & 0x10 ? 10 : 0);
+  }
+  if ((await readAt(handle, pos, 4)).toString("latin1") !== "fLaC") return null;
+  const info = {};
+  pos += 4;
+  for (let block = 0; block < 64; block++) {
+    const hdr = await readAt(handle, pos, 4);
+    if (hdr.length < 4) break;
+    const last = (hdr[0] & 0x80) !== 0;
+    const type = hdr[0] & 0x7f;
+    const size = hdr.readUIntBE(1, 3);
+    if (type === 0 || type === 4) {
+      const body = await readAt(handle, pos + 4, Math.min(size, 1 << 20));
+      if (type === 0 && body.length >= 18) {
+        const rate = (body[10] << 12) | (body[11] << 4) | (body[12] >> 4);
+        const samples = (body[13] & 0x0f) * 2 ** 32 + body.readUInt32BE(14);
+        if (rate > 0 && samples > 0) info.ms = Math.round((samples / rate) * 1000);
+      } else if (type === 4) {
+        let o = 0;
+        const vendor = body.readUInt32LE(o);
+        o += 4 + vendor;
+        const count = body.readUInt32LE(o);
+        o += 4;
+        for (let i = 0; i < count && o + 4 <= body.length; i++) {
+          const len = body.readUInt32LE(o);
+          const text = body.toString("utf8", o + 4, Math.min(body.length, o + 4 + len));
+          o += 4 + len;
+          const eq = text.indexOf("=");
+          const key = text.slice(0, eq).toUpperCase();
+          if (TAG_KEYS.includes(key)) info[key.toLowerCase()] ??= text.slice(eq + 1);
+        }
+      }
+    }
+    pos += 4 + size;
+    if (last) break;
+  }
+  return info;
+}
+
+function synchsafe(buffer, offset) {
+  return ((buffer[offset] & 0x7f) << 21) | ((buffer[offset + 1] & 0x7f) << 14) | ((buffer[offset + 2] & 0x7f) << 7) | (buffer[offset + 3] & 0x7f);
+}
+
+function id3Text(body) {
+  const encoding = body[0];
+  let text;
+  if (encoding === 1 || encoding === 2) {
+    let data = body.subarray(1);
+    let bigEndian = encoding === 2;
+    if (data[0] === 0xfe && data[1] === 0xff) {
+      bigEndian = true;
+      data = data.subarray(2);
+    } else if (data[0] === 0xff && data[1] === 0xfe) {
+      data = data.subarray(2);
+    }
+    data = Buffer.from(data.subarray(0, data.length - (data.length % 2)));
+    if (bigEndian) data.swap16();
+    text = data.toString("utf16le");
+  } else {
+    text = body.toString(encoding === 3 ? "utf8" : "latin1", 1);
+  }
+  // ID3v2.4 separates several values with NUL; keep the first.
+  return text.split("\0")[0].trim();
+}
+
+const ID3_FRAMES = {
+  TIT2: "title", TT2: "title",
+  TPE1: "artist", TP1: "artist",
+  TPE2: "albumartist", TP2: "albumartist",
+  TALB: "album", TAL: "album",
+  TRCK: "tracknumber", TRK: "tracknumber",
+  TPOS: "discnumber", TPA: "discnumber",
+  TLEN: "tlen", TLE: "tlen",
+};
+
+async function readMp3(handle) {
+  const info = {};
+  let audioStart = 0;
+  const head = await readAt(handle, 0, 10);
+  if (head.length === 10 && head.toString("latin1", 0, 3) === "ID3") {
+    const major = head[3];
+    const flags = head[5];
+    const size = synchsafe(head, 6);
+    audioStart = 10 + size + (flags & 0x10 ? 10 : 0);
+    const tag = await readAt(handle, 10, Math.min(size, 4 << 20));
+    let o = 0;
+    if (flags & 0x40 && major >= 3) o += major === 4 ? synchsafe(tag, 0) : tag.readUInt32BE(0) + 4;
+    const idLength = major === 2 ? 3 : 4;
+    const headerLength = major === 2 ? 6 : 10;
+    while (o + headerLength <= tag.length) {
+      const id = tag.toString("latin1", o, o + idLength);
+      if (!/^[A-Z0-9]+$/.test(id)) break;
+      const frameSize =
+        major === 2 ? tag.readUIntBE(o + 3, 3) : major === 4 ? synchsafe(tag, o + 4) : tag.readUInt32BE(o + 4);
+      const body = tag.subarray(o + headerLength, o + headerLength + frameSize);
+      const key = ID3_FRAMES[id];
+      if (key && body.length > 1) info[key] ??= id3Text(body);
+      o += headerLength + frameSize;
+    }
+  }
+  if (info.tlen && Number(info.tlen) > 0) info.ms = Number(info.tlen);
+  delete info.tlen;
+  if (info.ms == null) {
+    const ms = await mp3Length(handle, audioStart);
+    if (ms) info.ms = ms;
+  }
+  return info;
+}
+
+// The length of an MP3 from its Xing/Info or VBRI header, or from its bitrate.
+async function mp3Length(handle, start) {
+  const chunk = await readAt(handle, start, 64 * 1024);
+  let i = 0;
+  while (i + 4 <= chunk.length && !(chunk[i] === 0xff && (chunk[i + 1] & 0xe0) === 0xe0)) i++;
+  if (i + 4 > chunk.length) return null;
+  const b1 = chunk[i + 1];
+  const b2 = chunk[i + 2];
+  const b3 = chunk[i + 3];
+  const version = (b1 >> 3) & 3; // 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5
+  const layer = (b1 >> 1) & 3; // 1 = Layer III
+  if (version === 1 || layer !== 1) return null;
+  const rates = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] }[version];
+  const rate = rates[(b2 >> 2) & 3];
+  if (!rate) return null;
+  const mono = (b3 >> 6) === 3;
+  const samplesPerFrame = version === 3 ? 1152 : 576;
+  const sideInfo = version === 3 ? (mono ? 17 : 32) : mono ? 9 : 17;
+  const xing = i + 4 + sideInfo;
+  const tag = chunk.toString("latin1", xing, xing + 4);
+  if ((tag === "Xing" || tag === "Info") && chunk[xing + 7] & 1) {
+    const frames = chunk.readUInt32BE(xing + 8);
+    return Math.round((frames * samplesPerFrame * 1000) / rate);
+  }
+  if (chunk.toString("latin1", i + 36, i + 40) === "VBRI") {
+    const frames = chunk.readUInt32BE(i + 36 + 14);
+    return Math.round((frames * samplesPerFrame * 1000) / rate);
+  }
+  const kbps =
+    version === 3
+      ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][(b2 >> 4) & 15]
+      : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][(b2 >> 4) & 15];
+  if (!kbps) return null;
+  const { size } = await handle.stat();
+  return Math.round(((size - start - i) * 8) / kbps);
+}
+
+const MP4_KEYS = {
+  "©nam": "title",
+  "©ART": "artist",
+  aART: "albumartist",
+  "©alb": "album",
+};
+
+async function readMp4(handle) {
+  const { size: fileSize } = await handle.stat();
+  // Find moov among the top-level boxes; it may be at the end of the file.
+  let pos = 0;
+  let moov = null;
+  for (let n = 0; n < 1000 && pos + 8 <= fileSize; n++) {
+    const hdr = await readAt(handle, pos, 16);
+    if (hdr.length < 8) break;
+    let size = hdr.readUInt32BE(0);
+    const type = hdr.toString("latin1", 4, 8);
+    let headerLength = 8;
+    if (size === 1 && hdr.length >= 16) {
+      size = Number(hdr.readBigUInt64BE(8));
+      headerLength = 16;
+    } else if (size === 0) {
+      size = fileSize - pos;
+    }
+    if (size < headerLength) break;
+    if (type === "moov") {
+      moov = await readAt(handle, pos + headerLength, Math.min(size - headerLength, 32 << 20));
+      break;
+    }
+    pos += size;
+  }
+  if (!moov) return null;
+  const info = {};
+  const boxes = (buffer, from, to, visit) => {
+    let o = from;
+    while (o + 8 <= to) {
+      const size = buffer.readUInt32BE(o);
+      const type = buffer.toString("latin1", o + 4, o + 8);
+      if (size < 8 || o + size > to) break;
+      visit(type, o + 8, o + size);
+      o += size;
+    }
+  };
+  boxes(moov, 0, moov.length, (type, start, end) => {
+    if (type === "mvhd") {
+      const version = moov[start];
+      const scale = version === 1 ? moov.readUInt32BE(start + 20) : moov.readUInt32BE(start + 12);
+      const duration = version === 1 ? Number(moov.readBigUInt64BE(start + 24)) : moov.readUInt32BE(start + 16);
+      if (scale > 0 && duration > 0) info.ms = Math.round((duration / scale) * 1000);
+    }
+    if (type !== "udta") return;
+    boxes(moov, start, end, (type, start, end) => {
+      if (type !== "meta") return;
+      boxes(moov, start + 4, end, (type, start, end) => {
+        if (type !== "ilst") return;
+        boxes(moov, start, end, (key, start, end) => {
+          boxes(moov, start, end, (type, start, end) => {
+            if (type !== "data" || end - start < 8) return;
+            const value = moov.subarray(start + 8, end);
+            if (MP4_KEYS[key]) info[MP4_KEYS[key]] ??= value.toString("utf8").trim();
+            if ((key === "trkn" || key === "disk") && value.length >= 4) {
+              const number = value.readUInt16BE(2);
+              if (number) info[key === "trkn" ? "tracknumber" : "discnumber"] ??= String(number);
+            }
+          });
+        });
+      });
+    });
+  });
+  return info;
+}
+
+// Disc, track number and title from a file name such as "01 - Title.flac",
+// "1-07 Title.flac", "Artist - Album - 06 - Title.mp3", or "2. Title.m4a".
+export function parseFileName(rel) {
+  const name = path.parse(baseName(path.basename(rel))).name.trim();
+  let m = name.match(/^(\d{1,2})[-.](\d{1,3})(?:\s*[-.]\s*|\s+)(.+)$/);
+  if (m) return { disc: Number(m[1]), number: Number(m[2]), title: m[3].trim() };
+  m = name.match(/^(\d{1,3})(?:\s*[-.)_]\s*|\s+)(.+)$/);
+  if (m) return { disc: null, number: Number(m[1]), title: m[2].trim() };
+  m = name.match(/^.+?\s-\s(\d{1,3})\s-\s(.+)$/);
+  if (m) return { disc: null, number: Number(m[1]), title: m[2].trim() };
+  return { disc: null, number: null, title: name };
+}
+
+// An album or artist name from a folder name: drops a year or format in
+// brackets, like "Here I Am (2010)" or "Album [FLAC 24-96]".
+function cleanFolderName(name) {
+  return String(name ?? "")
+    .replace(/\s*[[({]\s*(?:\d{4}|flac|mp3|m4a|aac|alac|wav|web|cd|vinyl|\d{2,3}\s*kbps|v0|320|24[- ]?bit|16[- ]?bit|[\d.]+\s*-\s*[\d.]+|[^\])}]*\b(?:flac|mp3|kbps|bit|khz)\b[^\])}]*)\s*[\])}]/gi, "")
+    .replace(/_/g, " ")
+    .trim();
 }
 
 // Copies a FLAC file with ARTIST and ALBUMARTIST set to `artist`, keeping the
@@ -508,6 +800,39 @@ async function requestUnlistedTracks(api, info) {
   return { requested, failed };
 }
 
+// The album folders of the import folder, kept for a short while: Aurral
+// searches track by track, and each search would walk the whole folder again.
+const FOLDER_CACHE_MS = 30 * 1000;
+const folderCache = new Map();
+async function cachedAlbumFolders(root) {
+  const hit = folderCache.get(root);
+  if (hit && Date.now() - hit.at < FOLDER_CACHE_MS) return hit.folders;
+  const folders = await findAlbumFolders(root);
+  folderCache.set(root, { at: Date.now(), folders });
+  return folders;
+}
+
+// The artist and album a file's folders suggest, for files without tags:
+// "Artist/Album/01 - Title", "Artist - Album (1998)/01 - Title", or
+// "Artist - Album - 01 - Title".
+export function folderGuess(root, dir, rel) {
+  const albumDir = isDisc(dir) && dir !== root ? path.dirname(dir) : dir;
+  const name = cleanFolderName(path.basename(albumDir));
+  const dash = name.split(/\s+-\s+/);
+  let artist = null;
+  let album = name || null;
+  if (albumDir !== root && path.dirname(albumDir) !== root && inside(root, path.dirname(albumDir))) {
+    artist = cleanFolderName(path.basename(path.dirname(albumDir))) || null;
+    if (dash.length === 2 && artist && coverage(dash[0], artist) >= 0.5) album = dash[1];
+  } else if (dash.length === 2) {
+    [artist, album] = dash;
+  } else {
+    const parts = path.parse(rel).name.split(/\s+-\s+/);
+    if (parts.length >= 4) [artist, album] = parts;
+  }
+  return { artist: artist?.trim() || null, album: album?.trim() || null };
+}
+
 // ---------- the plugin ----------
 
 export default {
@@ -516,7 +841,15 @@ export default {
     const folders = await findAlbumFolders(root);
     const files = folders.reduce((n, f) => n + f.files.length, 0);
     if (folders.length === 0) return { message: `${root} is readable but holds no audio files yet.` };
-    return { message: `Found ${folders.length} album folder${folders.length === 1 ? "" : "s"} with ${files} audio files in ${root}.` };
+    // Name a few folders, so the admin can see the path points where they meant.
+    const names = folders
+      .map((f) => path.relative(root, f.dir) || path.basename(f.dir))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const shown = names.slice(0, 8).join("; ");
+    const more = names.length > 8 ? `; and ${names.length - 8} more` : "";
+    return {
+      message: `Found ${folders.length} album folder${folders.length === 1 ? "" : "s"} with ${files} audio files in ${root}: ${shown}${more}.`,
+    };
   },
 
   actions: {
@@ -546,7 +879,10 @@ export default {
       if (extra.requested.length) console.log(`requested ${extra.requested.length} tracks the album didn't list: ${extra.requested.join("; ")}`);
       for (const failure of extra.failed) console.log(`couldn't request ${failure}`);
       const total = missing.length + extra.requested.length;
-      const notes = extra.failed.length ? ` ${extra.failed.length} couldn't be requested: ${extra.failed.join("; ")}.` : "";
+      let notes = extra.failed.length ? ` ${extra.failed.length} couldn't be requested: ${extra.failed.join("; ")}.` : "";
+      if (bestFiles.length < album.tracks.length) {
+        notes += ` The folder has ${bestFiles.length} file${bestFiles.length === 1 ? "" : "s"} for ${album.tracks.length} tracks, so Aurral takes those track by track and looks for the rest in your other download sources.`;
+      }
       return {
         message: `${found} Aurral is importing the ${total} missing tracks now; follow them on the album page.${notes}`,
       };
@@ -604,38 +940,56 @@ export default {
     async search({ settings, track }) {
       const root = await importRoot(settings);
       if (!track?.title) return [];
-      const folders = await findAlbumFolders(root);
+      const folders = await cachedAlbumFolders(root);
+      const wantArtist = stripFeat(track.artist ?? "");
       const candidates = [];
       for (const folder of folders) {
         for (const rel of folder.files) {
-          if (titleOverlap([track.title], [rel])?.hits === 1) candidates.push({ folder, rel });
+          if (titleOverlap([track.title], [rel])?.hits !== 1) continue;
+          // Cheap first ranking by path, so a common title like "Intro" keeps
+          // the files from the right album among the ones whose tags are read.
+          const where = path.relative(root, path.join(folder.dir, rel));
+          const hint = (track.album ? coverage(track.album, where) : 0) + (wantArtist ? coverage(wantArtist, where) : 0);
+          candidates.push({ folder, rel, hint });
         }
       }
+      candidates.sort((a, b) => b.hint - a.hint);
       const results = [];
-      for (const { folder, rel } of candidates.slice(0, 200)) {
+      for (const { folder, rel } of candidates.slice(0, 100)) {
         const file = path.join(folder.dir, rel);
-        const tags = (await readFlacInfo(file)) ?? {};
-        const disc = parseInt(tags.discnumber ?? "", 10) || (isDisc(folder.dir) ? parseInt(path.basename(folder.dir).replace(/\D+/g, ""), 10) || null : null);
-        const number = parseInt(tags.tracknumber ?? "", 10) || parseInt(path.basename(rel), 10) || null;
+        const tags = (await readInfo(file)) ?? {};
+        const named = parseFileName(rel);
+        const guess = folderGuess(root, folder.dir, rel);
+        const discFolder = isDisc(path.dirname(file)) ? parseInt(path.basename(path.dirname(file)).replace(/\D+/g, ""), 10) || null : null;
+        const disc = parseInt(tags.discnumber ?? "", 10) || named.disc || discFolder;
+        const number = parseInt(tags.tracknumber ?? "", 10) || named.number;
+        const fileAlbum = tags.album ?? guess.album;
+        const fileArtist = tags.albumartist ?? tags.artist ?? guess.artist;
+        const where = `${tags.albumartist ?? ""} ${tags.artist ?? ""} ${path.relative(root, file)}`;
+        const artistShare = wantArtist ? coverage(wantArtist, where) : 0;
+        const albumShare = track.album && fileAlbum ? Math.max(coverage(fileAlbum, track.album), coverage(track.album, fileAlbum)) : 0;
+
         let rank = 0;
-        if (track.album) rank += coverage(tags.album ?? path.basename(folder.dir), track.album) + coverage(track.album, tags.album ?? path.basename(folder.dir));
+        if (track.album && fileAlbum) rank += coverage(fileAlbum, track.album) + coverage(track.album, fileAlbum);
         if (track.trackNumber && number === track.trackNumber) rank += 1;
         if (track.discNumber && disc === track.discNumber) rank += 1;
         if (track.durationMs && tags.ms) rank += Math.max(0, 1 - Math.abs(track.durationMs - tags.ms) / 30000);
-        if (track.artist) rank += coverage(stripFeat(track.artist), `${tags.albumartist ?? ""} ${tags.artist ?? ""} ${folder.dir}`) * 0.5;
-        // A file in the album's own folder, at the track's place or under the
-        // album's name, stands for the requested track even when its artist tag
-        // names the performers: report and tag it with the album's artist.
-        const folderAlbum = tags.album ?? path.basename(isDisc(folder.dir) ? path.dirname(folder.dir) : folder.dir);
-        const sameAlbum = track.album && Math.max(coverage(folderAlbum, track.album), coverage(track.album, folderAlbum)) >= 0.6;
+        rank += artistShare * 0.5;
+
+        // A file in the requested album's own folder, at the track's place or
+        // under the album's artist, stands for the requested track even when its
+        // artist tag names the performers (classical rips often tag the
+        // orchestra): report and tag it with the album's artist. A file from
+        // another album keeps its own artist, so Aurral can turn it down.
+        const sameAlbum = albumShare >= 0.6;
         const samePlace = track.trackNumber && number === track.trackNumber && (!track.discNumber || !disc || disc === track.discNumber);
-        const claim = track.artist && (sameAlbum || samePlace) ? track.artist : null;
+        const claim = track.artist && sameAlbum && (samePlace || artistShare >= 0.5) ? track.artist : null;
         results.push({
           rank,
           id: file,
-          title: tags.title ?? path.parse(rel).name.replace(/^\d+[\s.-]*/, ""),
-          artist: claim ?? tags.artist ?? tags.albumartist ?? track.artist ?? "Unknown",
-          album: tags.album ?? path.basename(folder.dir),
+          title: tags.title ?? named.title,
+          artist: claim ?? fileArtist ?? "Unknown",
+          album: fileAlbum ?? null,
           durationMs: tags.ms ?? null,
           format: path.extname(rel).slice(1).toLowerCase() || null,
           data: claim ? { file, artist: claim } : { file },
@@ -685,7 +1039,15 @@ export default {
     async searchAlbum({ settings, album }) {
       const root = await importRoot(settings);
       const plans = await planImports(root, album);
-      return plans.slice(0, 5).map((plan) => ({
+      // Aurral takes an album only when every track of the release pairs with
+      // a file, so a folder with fewer files can't be the album. Leave those to
+      // the track-by-track searches, which take each file that is there.
+      const needed = album?.tracks?.length ?? 0;
+      const whole = plans.filter((plan) => fileCount(plan) >= needed);
+      for (const plan of plans.filter((p) => !whole.includes(p)).slice(0, 3)) {
+        console.log(`${describe(plan, root)} has fewer files than the ${needed} tracks of ${album.title}; leaving its tracks to track searches`);
+      }
+      return whole.slice(0, 5).map((plan) => ({
         id: plan.parts.map((p) => p.dir).join("|"),
         // The folders stand for the requested album, so report the album's own
         // names: folder names like "Artist - Album (1998) [FLAC]" would not match.
@@ -732,7 +1094,7 @@ export default {
           copied++;
         }
         for (const rel of wanted) {
-          const tags = await readFlacInfo(path.join(folder, rel));
+          const tags = path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)) : null;
           if (tags) {
             console.log(
               `${path.basename(folder)}/${rel}: ${clock(tags.ms)}, disc ${tags.discnumber ?? "-"}, track ${tags.tracknumber ?? "-"}, ` +
