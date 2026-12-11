@@ -173,6 +173,7 @@ test("numbers a one-disc download as the release's discs", async () => {
     tracks: names.map((title, i) => ({ title, discNumber: i < 2 ? 1 : 2, trackNumber: i < 2 ? i + 1 : i - 1, durationMs: lengths[i] * 1000 })),
   };
   const [best] = await searchAlbum(album);
+  assert.ok(best.id.endsWith("#release=tagged"), "retagged copies are offered under an id of their own");
   const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
   await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
   const third = await readInfo(path.join(directory, "03 Beta One.flac"));

@@ -695,6 +695,16 @@ export async function copyFlacWithComments(from, to, edit) {
 // up with the release track for track (as many files as tracks, in order, and
 // each length within 2 seconds of its track), return the release's place and
 // title for each file, so the copies can be tagged the way a tagger would.
+// The tags of each FLAC file, for releasePlaces.
+async function fileInfos(folder, rels) {
+  const infos = [];
+  for (const rel of rels) {
+    const tags = path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)).catch(() => null) : null;
+    infos.push({ rel, tags });
+  }
+  return infos;
+}
+
 export function releasePlaces(albumTracks, files) {
   const release = [...(albumTracks ?? [])]
     .filter((t) => t.trackNumber)
@@ -1148,8 +1158,20 @@ export default {
         `album search for ${album?.artist ?? "?"} - ${album?.title ?? "?"} (${needed} tracks): ` +
           (whole.length ? `offered ${whole.slice(0, 5).map((plan) => describe(plan, root)).join("; ")}` : "no folder holds it"),
       );
-      return whole.slice(0, 5).map((plan) => ({
-        id: plan.parts.map((p) => p.dir).join("|"),
+      const offers = [];
+      for (const plan of whole.slice(0, 5)) {
+        const id = plan.parts.map((p) => p.dir).join("|");
+        // Aurral remembers a result it rejected for these tracks, by its id,
+        // even after the album is removed and added again. Copies tagged with
+        // the release's titles and places are different files from the ones
+        // an earlier version handed over, so they get an id of their own.
+        const tagged =
+          plan.parts.length === 1 &&
+          releasePlaces(album?.tracks, await fileInfos(plan.parts[0].dir, plan.parts[0].files ?? []));
+        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"}` : id });
+      }
+      return offers.map(({ plan, id }) => ({
+        id,
         // The folders stand for the requested album, so report the album's own
         // names: folder names like "Artist - Album (1998) [FLAC]" would not match.
         title: album.title ?? path.basename(plan.parts[0].dir),
@@ -1177,10 +1199,7 @@ export default {
         if (wanted.length === 0) throw new Error(`${folder} has none of the album's audio files any more.`);
         // Keep each disc in its own folder so Aurral can tell the discs apart.
         const into = several ? path.join(directory, path.basename(folder)) : directory;
-        const infos = [];
-        for (const rel of wanted) {
-          infos.push({ rel, tags: path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)) : null });
-        }
+        const infos = await fileInfos(folder, wanted);
         const places = several ? null : releasePlaces(album?.tracks, infos);
         if (places) {
           console.log(`${path.basename(folder)} lines up with the release track for track; tagging the copies with the release's titles, places and the album's artist`);
