@@ -1437,10 +1437,22 @@ async function claimedTrackResult(root, dataFolder, track) {
     title: track.title,
     artist: track.artist ?? "Unknown",
     album: track.album ?? null,
-    durationMs: tags.ms ?? null,
+    durationMs: lengthForReview(tags.ms, track.durationMs),
     format: path.extname(file).slice(1).toLowerCase() || null,
     data: { file, claimedTrack: { title: track.title, artist: track.artist ?? null, album: track.album ?? null, disc, track: track.trackNumber } },
   };
+}
+
+// Aurral drops a search result whose stated length is more than 2 seconds
+// off before downloading it, but a downloaded file whose measured length is
+// up to 30 seconds off, with the right title and artist, goes to the review
+// queue. A file at the track's own place on its album states no length in
+// that window, so Aurral measures it and asks the person.
+export function lengthForReview(fileMs, trackMs) {
+  if (!fileMs) return null;
+  if (!trackMs) return fileMs;
+  const gap = Math.abs(fileMs - trackMs);
+  return gap > 2000 && gap <= 30000 ? null : fileMs;
 }
 
 // Tags for a claimed file offered to one track: the track's title, artist and
@@ -1564,16 +1576,7 @@ async function requestAlbum(api, libraryAlbumId) {
 // release track it doesn't list (an edition's extra disc, say) is requested on
 // its own, as its download button would.
 async function requestUnlistedTracks(api, info) {
-  const query = info.mbid ? `?release=${encodeURIComponent(info.mbid)}` : "";
-  const answer = await callApi(api, `/artists/release-group/${encodeURIComponent(info.releaseGroupMbid)}/tracks${query}`);
-  const release = Array.isArray(answer) ? answer : (answer?.tracks ?? []);
-  const rows = await callApi(api, `/library/tracks?albumId=${encodeURIComponent(info.id)}`);
-  const listed = Array.isArray(rows) ? rows : (rows?.tracks ?? []);
-  const places = new Set(listed.map((t) => `${t.discNumber ?? 1}-${t.trackNumber}`));
-  const mbids = new Set(listed.map((t) => t.mbid).filter(Boolean));
-  const unlisted = release.filter(
-    (t) => !(t.mbid && mbids.has(t.mbid)) && !places.has(`${t.discNumber ?? 1}-${t.trackNumber}`),
-  );
+  const { release, unlisted } = await unlistedTracks(api, info);
   const requested = [];
   const failed = [];
   for (const t of unlisted) {
@@ -1598,6 +1601,23 @@ async function requestUnlistedTracks(api, info) {
     }
   }
   return { requested, failed };
+}
+
+// The release's tracks the Library doesn't list for the album, such as one
+// whose file was deleted along with its row.
+async function unlistedTracks(api, info) {
+  if (!info?.releaseGroupMbid) return { release: [], unlisted: [] };
+  const query = info.mbid ? `?release=${encodeURIComponent(info.mbid)}` : "";
+  const answer = await callApi(api, `/artists/release-group/${encodeURIComponent(info.releaseGroupMbid)}/tracks${query}`);
+  const release = Array.isArray(answer) ? answer : (answer?.tracks ?? []);
+  const rows = await callApi(api, `/library/tracks?albumId=${encodeURIComponent(info.id)}`);
+  const listed = Array.isArray(rows) ? rows : (rows?.tracks ?? []);
+  const places = new Set(listed.map((t) => `${t.discNumber ?? 1}-${t.trackNumber}`));
+  const mbids = new Set(listed.map((t) => t.mbid).filter(Boolean));
+  const unlisted = release.filter(
+    (t) => !(t.mbid && mbids.has(t.mbid)) && !places.has(`${t.discNumber ?? 1}-${t.trackNumber}`),
+  );
+  return { release, unlisted };
 }
 
 // The album folders of the import folder, kept for a short while: Aurral
@@ -1656,7 +1676,13 @@ export default {
     async "import-album"({ settings, api, album, dataFolder }) {
       const root = await importRoot(settings);
       const missing = album.tracks.filter((t) => !t.path);
-      if (missing.length === 0) return { message: `${album.title} has every track already.` };
+      if (missing.length === 0) {
+        // Deleting a track's file can take its row off the album, so check the
+        // release's own track list too.
+        const info = await callApi(api, `/library/albums/${encodeURIComponent(album.id)}`).catch(() => null);
+        const { unlisted } = await unlistedTracks(api, info).catch(() => ({ unlisted: [] }));
+        if (unlisted.length === 0) return { message: `${album.title} has every track already.` };
+      }
 
       const plans = await planImports(root, {
         title: album.title,
@@ -1805,7 +1831,7 @@ export default {
           title: tags.title ?? named.title,
           artist: claim ?? fileArtist ?? "Unknown",
           album: fileAlbum ?? null,
-          durationMs: tags.ms ?? null,
+          durationMs: sameAlbum && samePlace ? lengthForReview(tags.ms, track.durationMs) : tags.ms ?? null,
           format: path.extname(rel).slice(1).toLowerCase() || null,
           data: claim ? { file, artist: claim } : { file },
         });

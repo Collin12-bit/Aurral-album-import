@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, watchClaimedAlbum, WATCH } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, watchClaimedAlbum, WATCH, lengthForReview } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -461,4 +461,11 @@ test("a track search for a claimed album offers the file at its place, tagged fo
   assert.equal((await readInfo(path.join(dir, "02. Romanza.flac"))).title, "Romanza", "the import folder's file is unchanged");
   const unclaimed = await plugin.downloadSource.search({ settings, track: { ...track, albumMbid: "rg-else", album: "Else" }, dataFolder });
   assert.ok(unclaimed.every((r) => !r.data.claimedTrack), "another album's search gets no claimed file");
+});
+
+test("a file at the track's place states no length when only the review queue would take it", () => {
+  assert.equal(lengthForReview(635037, 639000), null, "4 seconds off: Aurral measures it after download");
+  assert.equal(lengthForReview(639500, 639000), 639500, "within 2 seconds: stated as is");
+  assert.equal(lengthForReview(600000, 639000), 600000, "39 seconds off: stated, so Aurral turns it down");
+  assert.equal(lengthForReview(635037, null), 635037);
 });
