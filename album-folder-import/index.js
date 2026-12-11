@@ -1419,6 +1419,80 @@ async function callApi(api, route, options = {}) {
   return body;
 }
 
+// How long Import from folder waits for Aurral before it stops watching.
+export const WATCH = { ms: 25 * 60 * 1000, everyMs: 20 * 1000 };
+
+// The claimed folder's file for each of the album's places, "disc-track" →
+// full path, when the folder holds exactly one file per track.
+async function claimedFiles(album, plan) {
+  if (plan.parts.length !== 1) return null;
+  const part = plan.parts[0];
+  const tracks = (album.tracks ?? []).filter((t) => t.trackNumber).map((t) => ({ ...t, discNumber: t.discNumber ?? 1 }));
+  const places = releasePlaces(tracks, await fileInfos(part.dir, part.files), { claimed: true });
+  if (!places) return null;
+  const byPlace = new Map();
+  for (const [rel, place] of places) byPlace.set(`${place.disc}-${place.track}`, path.join(part.dir, rel));
+  return byPlace;
+}
+
+const OPEN = new Set(["pending", "downloading", "cancel_requested", "queued", "searching", "processing"]);
+
+// Watches the album's tracks until Aurral is done with them. Each one Aurral
+// gave up on gets the claimed file for its place.
+export async function importWhatAurralRefuses(api, album, byPlace, limitMs = WATCH.ms) {
+  const imported = [];
+  const tried = new Set();
+  const failures = [];
+  const until = Date.now() + limitMs;
+  let settled = false;
+  let review = 0;
+  while (true) {
+    let jobs = [];
+    try {
+      const failed = await callApi(api, "/playlists/jobs?status=failed");
+      jobs = (Array.isArray(failed) ? failed : []).filter(
+        (job) => job?.albumMbid && job.albumMbid === album.releaseGroupMbid && !tried.has(job.id),
+      );
+    } catch (error) {
+      console.log(`couldn't list the failed tracks: ${error.message}`);
+    }
+    for (const job of jobs) {
+      const file = byPlace.get(`${job.discNumber ?? 1}-${job.trackNumber}`);
+      if (!file) continue;
+      tried.add(job.id);
+      try {
+        await callApi(api, `/playlists/jobs/${encodeURIComponent(job.id)}/import-file`, {
+          method: "POST",
+          body: JSON.stringify({ path: file }),
+        });
+        imported.push(`${job.discNumber ?? 1}-${job.trackNumber} ${job.trackName ?? ""}`.trim());
+        console.log(`imported ${file} for ${job.trackName} (disc ${job.discNumber ?? 1}, track ${job.trackNumber}), which Aurral had turned down`);
+      } catch (error) {
+        failures.push(`${job.trackName}: ${error.message}`);
+        console.log(`couldn't import ${file} for ${job.trackName}: ${error.message}`);
+      }
+    }
+    let counts = null;
+    try {
+      counts = (await callApi(api, `/library/albums/${encodeURIComponent(album.id)}/status`))?.counts ?? null;
+    } catch (error) {
+      console.log(`couldn't read the album's status: ${error.message}`);
+    }
+    review = counts?.blocked ?? 0;
+    const open = counts ? Object.entries(counts).filter(([k]) => OPEN.has(k)).reduce((n, [, v]) => n + (v || 0), 0) : 1;
+    if (settled) break;
+    // One more pass after Aurral is done, for tracks that failed last.
+    if (open === 0) settled = true;
+    else if (Date.now() >= until) break;
+    if (!settled) await new Promise((resolve) => setTimeout(resolve, WATCH.everyMs));
+  }
+  let note = "";
+  if (!settled) note += " Aurral was still working on some tracks when Import from folder stopped watching; choose it again later for any that fail.";
+  if (review) note += ` ${review} track${review === 1 ? " waits" : "s wait"} in the review queue for you to approve.`;
+  if (failures.length) note += ` Couldn't import ${failures.length}: ${failures.join("; ")}.`;
+  return { imported, note };
+}
+
 function describe(plan, root) {
   return plan.parts
     .map((p) => `${path.relative(root, p.dir) || path.basename(p.dir)} (${p.files.length} file${p.files.length === 1 ? "" : "s"})`)
@@ -1572,6 +1646,17 @@ export default {
       let notes = extra.failed.length ? ` ${extra.failed.length} couldn't be requested: ${extra.failed.join("; ")}.` : "";
       if (bestFiles.length < album.tracks.length) {
         notes += ` The folder has ${bestFiles.length} file${bestFiles.length === 1 ? "" : "s"} for ${album.tracks.length} tracks, so Aurral takes those track by track and looks for the rest in your other download sources.`;
+      }
+      // Aurral turns an album down when one track's length is off by more
+      // than 2 seconds, even when the person said this folder is the album.
+      // Tracks it gives up on take the file at their place in the folder
+      // through Aurral's own import from disk, which trusts the person's choice.
+      const byPlace = await claimedFiles(album, best);
+      if (byPlace) {
+        const forced = await importWhatAurralRefuses(api, album, byPlace);
+        return {
+          message: `${found} Aurral imported the album${forced.imported.length ? `; ${forced.imported.length} track${forced.imported.length === 1 ? "" : "s"} it turned down came from your folder anyway (${forced.imported.join("; ")})` : ""}.${forced.note}${notes}`,
+        };
       }
       return {
         message: `${found} Aurral is importing the ${total} missing tracks now; follow them on the album page.${notes}`,

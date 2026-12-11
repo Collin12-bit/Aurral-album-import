@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, importWhatAurralRefuses, WATCH } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -400,4 +400,41 @@ test("finds a folder named for the performer when its name and track count match
   assert.deepEqual(found.map((m) => path.basename(m.folder.dir)), ["Daniil Trifonov - Golden Age"]);
   const fewer = await matchAlbum(root, { artist: "Alexander Scriabin", title: "Golden Age", tracks: [...tracks, { title: "Encore", discNumber: 1, trackNumber: 4 }] });
   assert.equal(fewer.length, 0, "a folder with a different number of files needs more evidence");
+});
+
+test("Import from folder imports the tracks Aurral turns down from the chosen folder", async () => {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let polls = 0;
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push(`${options.method ?? "GET"} ${url}`);
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 });
+    if (url.endsWith("/playlists/jobs?status=failed")) {
+      polls++;
+      // Aurral gives up on disc 1 track 2 on the second look.
+      return json(
+        polls < 2
+          ? []
+          : [
+              { id: "job-2", albumMbid: "rg-1", discNumber: 1, trackNumber: 2, trackName: "Two" },
+              { id: "other", albumMbid: "rg-other", discNumber: 1, trackNumber: 2, trackName: "Elsewhere" },
+            ],
+      );
+    }
+    if (url.includes("/import-file")) return json({ success: true });
+    if (url.endsWith("/status")) return json({ counts: { pending: polls < 2 ? 1 : 0, downloading: 0, failed: 1, blocked: 0 } });
+    return new Response("{}", { status: 404 });
+  };
+  const everyMs = WATCH.everyMs;
+  WATCH.everyMs = 1;
+  try {
+    const byPlace = new Map([["1-1", "/import/a/01.flac"], ["1-2", "/import/a/02.flac"]]);
+    const result = await importWhatAurralRefuses({ url: "http://aurral", key: "k" }, { id: 7, releaseGroupMbid: "rg-1" }, byPlace, 5000);
+    assert.deepEqual(result.imported, ["1-2 Two"]);
+    assert.equal(result.note, "");
+    assert.deepEqual(calls.filter((c) => c.startsWith("POST")), ["POST http://aurral/playlists/jobs/job-2/import-file"]);
+  } finally {
+    globalThis.fetch = realFetch;
+    WATCH.everyMs = everyMs;
+  }
 });
