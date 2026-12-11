@@ -1391,6 +1391,17 @@ async function importRoot(settings) {
   return path.resolve(root);
 }
 
+// A folder typed into Manual Search: relative to the import folder, or a
+// full path inside it.
+async function chosenFolder(root, input) {
+  const typed = String(input).trim().replace(/^["']|["']$/g, "");
+  const dir = path.resolve(root, typed);
+  if (!inside(root, dir)) throw new Error(`${typed} isn't inside the import folder ${root}.`);
+  const info = await stat(dir).catch(() => null);
+  if (!info?.isDirectory()) throw new Error(`There's no folder ${path.relative(root, dir) || typed} in the import folder ${root}.`);
+  return dir;
+}
+
 function inside(root, target) {
   const rel = path.relative(root, target);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -1781,26 +1792,32 @@ export default {
     // One track: the files in the import folder named for it. Aurral checks
     // each one's length and tags, and a file that is close but not exact goes
     // to the review queue instead of failing the whole album.
-    async search({ settings, track, dataFolder }) {
+    // With a folder typed into Manual Search, only that folder is searched,
+    // every file in it is listed, and the person's choice stands for the
+    // album: files named or numbered for the track take its artist.
+    async search({ settings, track, dataFolder, input }) {
       const root = await importRoot(settings);
       if (!track?.title) return [];
-      const claimed = await claimedTrackResult(root, dataFolder, track);
-      const folders = await cachedAlbumFolders(root);
+      const chosen = typeof input === "string" && input.trim() ? await chosenFolder(root, input) : null;
+      const claimed = chosen ? null : await claimedTrackResult(root, dataFolder, track);
+      const folders = chosen ? await findAlbumFolders(chosen) : await cachedAlbumFolders(root);
+      if (chosen && !folders.length) throw new Error(`${path.relative(root, chosen) || chosen} holds no audio files.`);
       const wantArtist = stripFeat(track.artist ?? "");
       const candidates = [];
       for (const folder of folders) {
         for (const rel of folder.files) {
-          if (titleOverlap([track.title], [rel])?.hits !== 1) continue;
+          const titled = titleOverlap([track.title], [rel])?.hits === 1;
+          if (!titled && !chosen) continue;
           // Cheap first ranking by path, so a common title like "Intro" keeps
           // the files from the right album among the ones whose tags are read.
           const where = path.relative(root, path.join(folder.dir, rel));
-          const hint = (track.album ? coverage(track.album, where) : 0) + (wantArtist ? coverage(wantArtist, where) : 0);
-          candidates.push({ folder, rel, hint });
+          const hint = (titled ? 2 : 0) + (track.album ? coverage(track.album, where) : 0) + (wantArtist ? coverage(wantArtist, where) : 0);
+          candidates.push({ folder, rel, hint, titled });
         }
       }
       candidates.sort((a, b) => b.hint - a.hint);
       const results = [];
-      for (const { folder, rel } of candidates.slice(0, 100)) {
+      for (const { folder, rel, titled } of candidates.slice(0, 100)) {
         const file = path.join(folder.dir, rel);
         const tags = (await readInfo(file)) ?? {};
         const named = parseFileName(rel);
@@ -1814,7 +1831,7 @@ export default {
         const artistShare = wantArtist ? coverage(wantArtist, where) : 0;
         const albumShare = track.album && fileAlbum ? Math.max(coverage(fileAlbum, track.album), coverage(track.album, fileAlbum)) : 0;
 
-        let rank = 0;
+        let rank = chosen && titled ? 2 : 0;
         if (track.album && fileAlbum) rank += coverage(fileAlbum, track.album) + coverage(track.album, fileAlbum);
         if (track.trackNumber && number === track.trackNumber) rank += 1;
         if (track.discNumber && disc === track.discNumber) rank += 1;
@@ -1826,9 +1843,10 @@ export default {
         // artist tag names the performers (classical rips often tag the
         // orchestra): report and tag it with the album's artist. A file from
         // another album keeps its own artist, so Aurral can turn it down.
-        const sameAlbum = albumShare >= 0.6;
+        const sameAlbum = chosen ? true : albumShare >= 0.6;
         const samePlace = track.trackNumber && number === track.trackNumber && (!track.discNumber || !disc || disc === track.discNumber);
-        const claim = track.artist && sameAlbum && (samePlace || artistShare >= 0.5) ? track.artist : null;
+        if (chosen && samePlace) rank += 2;
+        const claim = track.artist && sameAlbum && (samePlace || (chosen ? titled : artistShare >= 0.5)) ? track.artist : null;
         results.push({
           rank,
           id: file,
@@ -1844,7 +1862,8 @@ export default {
         .sort((a, b) => b.rank - a.rank)
         .map(({ rank, ...result }) => result)
         .filter((result) => result.data.file !== claimed?.data.file);
-      return (claimed ? [claimed, ...ranked] : ranked).slice(0, 10);
+      if (chosen) console.log(`${track.title}: listed ${ranked.length} files from ${path.relative(root, chosen) || chosen}, the folder you typed`);
+      return (claimed ? [claimed, ...ranked] : ranked).slice(0, chosen ? 50 : 10);
     },
 
     async download({ settings, result, directory }) {

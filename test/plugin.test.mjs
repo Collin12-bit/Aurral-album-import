@@ -484,3 +484,26 @@ test("the artist rewrite moves ARTISTS to PERFORMER, so the copy names only the 
   assert.deepEqual(keys("PERFORMER").sort(), ["Carlos Kleiber", "Ludwig van Beethoven"]);
   assert.deepEqual(keys("TITLE"), ["Seventh"]);
 });
+
+test("a folder typed into Manual Search lists all its files, the track's own first", async () => {
+  put("Typed/Odd Rip (2003)/01 aaa.mp3", mp3({ title: "aaa", artist: "Uploader", album: "Rip", track: 1 }));
+  put("Typed/Odd Rip (2003)/02 bbb.mp3", mp3({ title: "bbb", artist: "Uploader", album: "Rip", track: 2 }));
+  put("Typed/Odd Rip (2003)/03 Real Title.mp3", mp3({ title: "Real Title", artist: "Uploader", album: "Rip", track: 3 }));
+  const typed = (input, track) => plugin.downloadSource.search({ settings, upgrade: null, input,
+    track: { artist: "Requested", album: "The Album", discNumber: 1, durationMs: null, ...track } });
+
+  // By number: the file at the track's place takes the requested artist.
+  const byNumber = await typed("Typed/Odd Rip (2003)", { title: "Nothing alike", trackNumber: 2 });
+  assert.deepEqual(byNumber.map((r) => r.title), ["bbb", "aaa", "Real Title"]);
+  assert.equal(byNumber[0].artist, "Requested");
+  assert.equal(byNumber[1].artist, "Uploader");
+  // By title, given as a full path with a trailing slash.
+  const byTitle = await typed(` ${path.join(root, "Typed", "Odd Rip (2003)")}/ `, { title: "Real Title", trackNumber: 9 });
+  assert.equal(byTitle[0].title, "Real Title");
+  assert.equal(byTitle[0].artist, "Requested");
+  assert.equal(byTitle.length, 3);
+  // Only folders inside the import folder.
+  await assert.rejects(typed("../elsewhere", { title: "x" }), /isn't inside the import folder/);
+  await assert.rejects(typed(os.tmpdir(), { title: "x" }), /isn't inside the import folder/);
+  await assert.rejects(typed("Typed/Missing", { title: "x" }), /There's no folder Typed\/Missing/);
+});

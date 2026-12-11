@@ -14,6 +14,7 @@ Import albums into Aurral from a folder of files you already have, such as your 
 - **Import from folder** (on an album): imports the album from the folder that matches it.
 - **Import albums from folder** (on an artist): does the same for every incomplete album with a matching folder.
 - **Download source**: when Aurral looks for an album or track, the plugin offers matching files from the import folder before your other sources. They also show in **Manual search**.
+- **Manual search with a folder**: when the right file isn't listed, type its folder into the **Folder** field, like `Artist/Album`, relative to the import folder or as a full path inside it. Every file in that folder is listed, the one named or numbered for the track first, and that file is tagged with the album's artist. Needs an Aurral version that includes [lklynet/aurral#2757](https://github.com/lklynet/aurral/pull/2757) (after 3.3.1).
 
 **Preview only** shows which folder would be used without importing anything. Your import folder is only read: files are copied, or hardlinked when **Hardlink instead of copying** is on.
 
