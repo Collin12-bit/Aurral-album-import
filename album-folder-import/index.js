@@ -1350,12 +1350,15 @@ async function readClaims(dataFolder) {
   }
 }
 
-export async function saveClaim(dataFolder, album, parts) {
+export async function saveClaim(dataFolder, album, parts, places = null) {
   if (!dataFolder) return;
   const claims = await readClaims(dataFolder);
   const cutoff = Date.now() - CLAIM_DAYS * 86400000;
   for (const [key, claim] of Object.entries(claims)) if (!(claim?.at > cutoff)) delete claims[key];
   const claim = { parts: parts.map((p) => ({ dir: p.dir, files: p.files ?? null })), title: album.title, at: Date.now() };
+  // The file for each of the release's places ("disc-track"), so a search for
+  // one track of the album finds its file even when its length is off.
+  if (places?.size) claim.places = Object.fromEntries(places);
   for (const key of claimKeys(album)) claims[key] = claim;
   await mkdir(dataFolder, { recursive: true });
   await writeFile(path.join(dataFolder, CLAIMS_FILE), JSON.stringify(claims, null, 1));
@@ -1419,6 +1422,52 @@ async function callApi(api, route, options = {}) {
   return body;
 }
 
+// The file the person's chosen folder holds at a searched track's place, as
+// a search result, or null.
+async function claimedTrackResult(root, dataFolder, track) {
+  if (!dataFolder || !track?.trackNumber) return null;
+  const claim = await findClaim(dataFolder, { releaseGroupMbid: track.albumMbid, artist: track.artist, title: track.album });
+  const disc = track.discNumber ?? 1;
+  const file = claim?.places?.[`${disc}-${track.trackNumber}`];
+  if (!file || !inside(root, path.resolve(file))) return null;
+  const tags = await readInfo(file);
+  if (!tags) return null;
+  return {
+    id: `${file}#claimed=${disc}-${track.trackNumber}`,
+    title: track.title,
+    artist: track.artist ?? "Unknown",
+    album: track.album ?? null,
+    durationMs: tags.ms ?? null,
+    format: path.extname(file).slice(1).toLowerCase() || null,
+    data: { file, claimedTrack: { title: track.title, artist: track.artist ?? null, album: track.album ?? null, disc, track: track.trackNumber } },
+  };
+}
+
+// Tags for a claimed file offered to one track: the track's title, artist and
+// place, the file's own artists kept as performers, and no recording ID.
+function claimedTrackTags(t) {
+  return (comments) => {
+    const keyOf = (c) => c.slice(0, c.indexOf("=")).toUpperCase();
+    const valueOf = (c) => c.slice(c.indexOf("=") + 1);
+    const drop = new Set([...PLACE_KEYS, "ARTIST", "ARTISTS", "ALBUMARTIST", "MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_TRACKID", "MUSICBRAINZ_ALBUMID"]);
+    const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
+    const out = comments.filter((c) => !drop.has(keyOf(c)));
+    for (const c of comments.filter((c) => keyOf(c) === "ARTIST")) {
+      const name = valueOf(c);
+      if (name !== t.artist && !performers.has(name)) {
+        performers.add(name);
+        out.push(`PERFORMER=${name}`);
+      }
+    }
+    const oldTitle = comments.find((c) => keyOf(c) === "TITLE");
+    if (oldTitle && valueOf(oldTitle) !== t.title && !out.some((c) => keyOf(c) === "SUBTITLE")) out.push(`SUBTITLE=${valueOf(oldTitle)}`);
+    out.push(`TITLE=${t.title}`, `DISCNUMBER=${t.disc}`, `TRACKNUMBER=${t.track}`);
+    if (t.artist) out.push(`ARTIST=${t.artist}`, `ALBUMARTIST=${t.artist}`);
+    if (t.album) out.push(`ALBUM=${t.album}`);
+    return out;
+  };
+}
+
 // How long Import from folder waits for Aurral before it stops watching.
 export const WATCH = { ms: 25 * 60 * 1000, everyMs: 20 * 1000 };
 
@@ -1437,60 +1486,51 @@ async function claimedFiles(album, plan) {
 
 const OPEN = new Set(["pending", "downloading", "cancel_requested", "queued", "searching", "processing"]);
 
-// Watches the album's tracks until Aurral is done with them. Each one Aurral
-// gave up on gets the claimed file for its place.
-export async function importWhatAurralRefuses(api, album, byPlace, limitMs = WATCH.ms) {
-  const imported = [];
-  const tried = new Set();
-  const failures = [];
+// Watches the album's tracks until Aurral is done with them. A track Aurral
+// gave up on is searched once more, so the plugin can offer it the file at
+// its place for review. Returns a sentence for the action's message.
+export async function watchClaimedAlbum(api, album, limitMs = WATCH.ms) {
+  const retried = new Set();
   const until = Date.now() + limitMs;
+  let counts = null;
   let settled = false;
-  let review = 0;
   while (true) {
-    let jobs = [];
     try {
       const failed = await callApi(api, "/playlists/jobs?status=failed");
-      jobs = (Array.isArray(failed) ? failed : []).filter(
-        (job) => job?.albumMbid && job.albumMbid === album.releaseGroupMbid && !tried.has(job.id),
-      );
+      for (const job of Array.isArray(failed) ? failed : []) {
+        if (!job?.id || job.albumMbid !== album.releaseGroupMbid || retried.has(job.id)) continue;
+        retried.add(job.id);
+        try {
+          await callApi(api, `/playlists/jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST" });
+          console.log(`searching ${job.trackName} again, to offer the file at its place in the chosen folder`);
+          settled = false;
+        } catch (error) {
+          console.log(`couldn't search ${job.trackName} again: ${error.message}`);
+        }
+      }
     } catch (error) {
       console.log(`couldn't list the failed tracks: ${error.message}`);
     }
-    for (const job of jobs) {
-      const file = byPlace.get(`${job.discNumber ?? 1}-${job.trackNumber}`);
-      if (!file) continue;
-      tried.add(job.id);
-      try {
-        await callApi(api, `/playlists/jobs/${encodeURIComponent(job.id)}/import-file`, {
-          method: "POST",
-          body: JSON.stringify({ path: file }),
-        });
-        imported.push(`${job.discNumber ?? 1}-${job.trackNumber} ${job.trackName ?? ""}`.trim());
-        console.log(`imported ${file} for ${job.trackName} (disc ${job.discNumber ?? 1}, track ${job.trackNumber}), which Aurral had turned down`);
-      } catch (error) {
-        failures.push(`${job.trackName}: ${error.message}`);
-        console.log(`couldn't import ${file} for ${job.trackName}: ${error.message}`);
-      }
-    }
-    let counts = null;
     try {
       counts = (await callApi(api, `/library/albums/${encodeURIComponent(album.id)}/status`))?.counts ?? null;
     } catch (error) {
       console.log(`couldn't read the album's status: ${error.message}`);
     }
-    review = counts?.blocked ?? 0;
     const open = counts ? Object.entries(counts).filter(([k]) => OPEN.has(k)).reduce((n, [, v]) => n + (v || 0), 0) : 1;
-    if (settled) break;
-    // One more pass after Aurral is done, for tracks that failed last.
-    if (open === 0) settled = true;
-    else if (Date.now() >= until) break;
-    if (!settled) await new Promise((resolve) => setTimeout(resolve, WATCH.everyMs));
+    if (open === 0) {
+      // One more look after Aurral is done, for tracks that failed last.
+      if (settled) break;
+      settled = true;
+    } else if (Date.now() >= until) {
+      return `Aurral is still importing ${album.title}; tracks whose length is off land in the review queue.`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, WATCH.everyMs));
   }
-  let note = "";
-  if (!settled) note += " Aurral was still working on some tracks when Import from folder stopped watching; choose it again later for any that fail.";
-  if (review) note += ` ${review} track${review === 1 ? " waits" : "s wait"} in the review queue for you to approve.`;
-  if (failures.length) note += ` Couldn't import ${failures.length}: ${failures.join("; ")}.`;
-  return { imported, note };
+  const n = (k) => counts?.[k] ?? 0;
+  const parts = [`${n("available")} of ${n("total")} tracks imported`];
+  if (n("blocked")) parts.push(`${n("blocked")} wait in the review queue for you to approve`);
+  if (n("failed")) parts.push(`${n("failed")} failed`);
+  return `${album.title}: ${parts.join(", ")}.`;
 }
 
 function describe(plan, root) {
@@ -1635,7 +1675,8 @@ export default {
 
       // The person picked this album: the download that follows takes this
       // folder, its files in order, without guessing again.
-      await saveClaim(dataFolder, album, best.parts);
+      const byPlace = await claimedFiles(album, best);
+      await saveClaim(dataFolder, album, best.parts, byPlace);
       console.log(`${album.title}: claimed ${describe(best, root)} for this album`);
       const { info, answer } = await requestAlbum(api, album.id);
       console.log(`requested album ${album.id} from ${describe(best, root)}: ${JSON.stringify(answer)?.slice(0, 500)}`);
@@ -1649,14 +1690,12 @@ export default {
       }
       // Aurral turns an album down when one track's length is off by more
       // than 2 seconds, even when the person said this folder is the album.
-      // Tracks it gives up on take the file at their place in the folder
-      // through Aurral's own import from disk, which trusts the person's choice.
-      const byPlace = await claimedFiles(album, best);
+      // It then fetches the tracks one by one, and the plugin offers each the
+      // file at its place, tagged with the track's title and artist: a track
+      // whose length is off waits in the review queue for the person.
       if (byPlace) {
-        const forced = await importWhatAurralRefuses(api, album, byPlace);
-        return {
-          message: `${found} Aurral imported the album${forced.imported.length ? `; ${forced.imported.length} track${forced.imported.length === 1 ? "" : "s"} it turned down came from your folder anyway (${forced.imported.join("; ")})` : ""}.${forced.note}${notes}`,
-        };
+        const watched = await watchClaimedAlbum(api, album);
+        return { message: `${found} ${watched}${notes}` };
       }
       return {
         message: `${found} Aurral is importing the ${total} missing tracks now; follow them on the album page.${notes}`,
@@ -1712,9 +1751,10 @@ export default {
     // One track: the files in the import folder named for it. Aurral checks
     // each one's length and tags, and a file that is close but not exact goes
     // to the review queue instead of failing the whole album.
-    async search({ settings, track }) {
+    async search({ settings, track, dataFolder }) {
       const root = await importRoot(settings);
       if (!track?.title) return [];
+      const claimed = await claimedTrackResult(root, dataFolder, track);
       const folders = await cachedAlbumFolders(root);
       const wantArtist = stripFeat(track.artist ?? "");
       const candidates = [];
@@ -1770,16 +1810,28 @@ export default {
           data: claim ? { file, artist: claim } : { file },
         });
       }
-      return results
+      const ranked = results
         .sort((a, b) => b.rank - a.rank)
-        .slice(0, 10)
-        .map(({ rank, ...result }) => result);
+        .map(({ rank, ...result }) => result)
+        .filter((result) => result.data.file !== claimed?.data.file);
+      return (claimed ? [claimed, ...ranked] : ranked).slice(0, 10);
     },
 
     async download({ settings, result, directory }) {
       const root = await importRoot(settings);
       const file = path.resolve(String(result?.data?.file ?? ""));
       if (!inside(root, file)) throw new Error(`${file} is outside the import folder ${root}.`);
+      const claimedTrack = result?.data?.claimedTrack;
+      if (claimedTrack) {
+        // Named and tagged as the requested track, without a recording ID, so
+        // Aurral checks its length and asks the person when it is off.
+        const place = { disc: claimedTrack.disc, track: claimedTrack.track, title: claimedTrack.title };
+        const name = releaseFileName(place, file);
+        if (await copyWithComments(file, path.join(directory, name), claimedTrackTags(claimedTrack))) {
+          console.log(`gave Aurral ${file} for ${claimedTrack.title} (disc ${claimedTrack.disc}, track ${claimedTrack.track}) from the folder you chose`);
+          return { path: name };
+        }
+      }
       const target = path.join(directory, path.basename(file));
       const artist = result?.data?.artist ? String(result.data.artist) : null;
       if (artist) {

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, importWhatAurralRefuses, WATCH } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, watchClaimedAlbum, WATCH } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -402,39 +402,63 @@ test("finds a folder named for the performer when its name and track count match
   assert.equal(fewer.length, 0, "a folder with a different number of files needs more evidence");
 });
 
-test("Import from folder imports the tracks Aurral turns down from the chosen folder", async () => {
+test("Import from folder searches a failed track again and reports the review queue", async () => {
   const realFetch = globalThis.fetch;
-  const calls = [];
+  const posts = [];
   let polls = 0;
   globalThis.fetch = async (url, options = {}) => {
-    calls.push(`${options.method ?? "GET"} ${url}`);
+    if (options.method === "POST") posts.push(url);
     const json = (body) => new Response(JSON.stringify(body), { status: 200 });
     if (url.endsWith("/playlists/jobs?status=failed")) {
       polls++;
-      // Aurral gives up on disc 1 track 2 on the second look.
       return json(
-        polls < 2
-          ? []
-          : [
+        polls === 2
+          ? [
               { id: "job-2", albumMbid: "rg-1", discNumber: 1, trackNumber: 2, trackName: "Two" },
               { id: "other", albumMbid: "rg-other", discNumber: 1, trackNumber: 2, trackName: "Elsewhere" },
-            ],
+            ]
+          : [],
       );
     }
-    if (url.includes("/import-file")) return json({ success: true });
-    if (url.endsWith("/status")) return json({ counts: { pending: polls < 2 ? 1 : 0, downloading: 0, failed: 1, blocked: 0 } });
+    if (url.endsWith("/retry")) return json({ success: true });
+    if (url.endsWith("/status")) {
+      return json({ counts: polls < 3 ? { total: 2, available: 1, pending: 1 } : { total: 2, available: 1, blocked: 1, pending: 0 } });
+    }
     return new Response("{}", { status: 404 });
   };
   const everyMs = WATCH.everyMs;
   WATCH.everyMs = 1;
   try {
-    const byPlace = new Map([["1-1", "/import/a/01.flac"], ["1-2", "/import/a/02.flac"]]);
-    const result = await importWhatAurralRefuses({ url: "http://aurral", key: "k" }, { id: 7, releaseGroupMbid: "rg-1" }, byPlace, 5000);
-    assert.deepEqual(result.imported, ["1-2 Two"]);
-    assert.equal(result.note, "");
-    assert.deepEqual(calls.filter((c) => c.startsWith("POST")), ["POST http://aurral/playlists/jobs/job-2/import-file"]);
+    const message = await watchClaimedAlbum({ url: "http://aurral", key: "k" }, { id: 7, title: "Album", releaseGroupMbid: "rg-1" }, 5000);
+    assert.deepEqual(posts, ["http://aurral/playlists/jobs/job-2/retry"]);
+    assert.equal(message, "Album: 1 of 2 tracks imported, 1 wait in the review queue for you to approve.");
   } finally {
     globalThis.fetch = realFetch;
     WATCH.everyMs = everyMs;
   }
+});
+
+test("a track search for a claimed album offers the file at its place, tagged for review", async () => {
+  ["Hymne", "Romanza"].forEach((t, i) =>
+    put(`Claimed Pianist - Bronze Age/0${i + 1}. ${t}.flac`, flac({ TITLE: t, ARTIST: "Igor Stravinsky", ALBUM: "Bronze Age", TRACKNUMBER: String(i + 1), MUSICBRAINZ_TRACKID: "old-rec" }, 3 + i)),
+  );
+  const dataFolder = mkdtempSync(path.join(os.tmpdir(), "afi-data-"));
+  const dir = path.join(root, "Claimed Pianist - Bronze Age");
+  await saveClaim(dataFolder, { artist: "Alexander Scriabin", title: "Bronze Age", releaseGroupMbid: "rg-bronze" }, [{ dir, files: null }],
+    new Map([["1-1", path.join(dir, "01. Hymne.flac")], ["2-1", path.join(dir, "02. Romanza.flac")]]));
+  const track = { title: "Serenade: II. Romance", artist: "Alexander Scriabin", album: "Bronze Age", albumMbid: "rg-bronze", discNumber: 2, trackNumber: 1, durationMs: 9000 };
+  const [first] = await plugin.downloadSource.search({ settings, track, dataFolder });
+  assert.equal(first.data.file, path.join(dir, "02. Romanza.flac"));
+  assert.equal(first.title, "Serenade: II. Romance");
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  const { path: name } = await plugin.downloadSource.download({ settings, result: first, directory });
+  assert.equal(name, "2-01 Serenade II. Romance.flac");
+  const info = await readInfo(path.join(directory, name));
+  assert.equal(info.title, "Serenade: II. Romance");
+  assert.equal(info.artist, "Alexander Scriabin");
+  assert.equal(info.discnumber, "2");
+  assert.equal(info.musicbrainz_trackid, undefined, "no recording ID, so Aurral checks the length");
+  assert.equal((await readInfo(path.join(dir, "02. Romanza.flac"))).title, "Romanza", "the import folder's file is unchanged");
+  const unclaimed = await plugin.downloadSource.search({ settings, track: { ...track, albumMbid: "rg-else", album: "Else" }, dataFolder });
+  assert.ok(unclaimed.every((r) => !r.data.claimedTrack), "another album's search gets no claimed file");
 });
