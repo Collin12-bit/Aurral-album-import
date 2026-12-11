@@ -1144,6 +1144,10 @@ export default {
       for (const plan of plans.filter((p) => !whole.includes(p)).slice(0, 3)) {
         console.log(`${describe(plan, root)} has fewer files than the ${needed} tracks of ${album.title}; leaving its tracks to track searches`);
       }
+      console.log(
+        `album search for ${album?.artist ?? "?"} - ${album?.title ?? "?"} (${needed} tracks): ` +
+          (whole.length ? `offered ${whole.slice(0, 5).map((plan) => describe(plan, root)).join("; ")}` : "no folder holds it"),
+      );
       return whole.slice(0, 5).map((plan) => ({
         id: plan.parts.map((p) => p.dir).join("|"),
         // The folders stand for the requested album, so report the album's own
