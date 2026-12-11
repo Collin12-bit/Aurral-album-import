@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, discRenumbering } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, releasePlaces } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -179,6 +179,7 @@ test("numbers a one-disc download as the release's discs", async () => {
   assert.equal(third.discnumber, "2");
   assert.equal(third.tracknumber, "1");
   assert.equal(third.title, "Beta One");
+  assert.equal(third.artist, "Pianist");
   assert.equal(third.ms, 5000);
   const source = await readInfo(path.join(root, "Evocations Box/03 Beta One.flac"));
   assert.equal(source.tracknumber, "3/5", "the import folder's file is unchanged");
@@ -186,6 +187,38 @@ test("numbers a one-disc download as the release's discs", async () => {
   // A length that disagrees means the files aren't this release: leave them.
   const off = album.tracks.map((t, i) => (i === 4 ? { ...t, durationMs: 60000 } : t));
   const files = await Promise.all(names.map(async (t, i) => ({ rel: `${String(i + 1).padStart(2, "0")} ${t}.flac`, tags: await readInfo(path.join(root, `Evocations Box/${String(i + 1).padStart(2, "0")} ${t}.flac`)) })));
-  assert.equal(discRenumbering(off, files), null);
-  assert.equal(discRenumbering(album.tracks, files).get("05 Beta Three.flac").track, 3);
+  assert.equal(releasePlaces(off, files), null);
+  assert.equal(releasePlaces(album.tracks, files).get("05 Beta Three.flac").track, 3);
+});
+
+test("tags copies with the release's titles and the album's artist", async () => {
+  const files = ["Symphony No. 2 op. 27 (Arr. for 2 Pianos) - III. Adagio", "Suite for 2 Pianos No. 2 op. 17 - 1. Introduction"];
+  files.forEach((t, i) =>
+    put(`Two Pianos/0${i + 1}. ${t}.flac`, flac({ TITLE: t, ARTIST: "Daniil Trifonov", ALBUMARTIST: "Daniil Trifonov", ALBUM: "For Two", TRACKNUMBER: i + 1 }, 4 + i)),
+  );
+  const album = {
+    artist: "Rachmaninoff",
+    title: "Rachmaninoff for Two",
+    releaseMbid: "3599cefd-c0b1-4bb4-917e-076a262c59de",
+    tracks: [
+      { title: "Symphony no. 2 in E minor, op. 27: 3. Adagio", discNumber: 1, trackNumber: 1, durationMs: 4400 },
+      { title: "Suite no. 2 for 2 Pianos, op. 17: 1. Introduction. Alla marcia", discNumber: 1, trackNumber: 2, durationMs: 5000 },
+    ],
+  };
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  const result = { id: "x", title: album.title, artist: album.artist, data: { parts: [{ dir: path.join(root, "Two Pianos"), files: null }] } };
+  await plugin.downloadSource.downloadAlbum({ settings, result, album, directory });
+  const first = await readInfo(path.join(directory, `01. ${files[0]}.flac`));
+  assert.equal(first.title, "Symphony no. 2 in E minor, op. 27: 3. Adagio");
+  assert.equal(first.artist, "Rachmaninoff");
+  assert.equal(first.album, "Rachmaninoff for Two");
+  assert.equal(first.musicbrainz_albumid, album.releaseMbid);
+  const source = await readInfo(path.join(root, `Two Pianos/01. ${files[0]}.flac`));
+  assert.equal(source.title, files[0], "the import folder's file is unchanged");
+
+  // One length more than 2 seconds off: the files keep their own tags.
+  const off = { ...album, tracks: album.tracks.map((t, i) => (i === 1 ? { ...t, durationMs: 9000 } : t)) };
+  const other = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  await plugin.downloadSource.downloadAlbum({ settings, result, album: off, directory: other });
+  assert.equal((await readInfo(path.join(other, `01. ${files[0]}.flac`))).title, files[0]);
 });

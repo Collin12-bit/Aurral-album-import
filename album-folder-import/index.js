@@ -687,51 +687,91 @@ export async function copyFlacWithComments(from, to, edit) {
   return true;
 }
 
-// Digital downloads of a multi-disc album often number every track on one
-// disc, 1 to N. Aurral pairs files with the release by disc and track, so it
-// would find nothing for the second disc. When the files run 1..N with no other
-// disc, N is the release's track count, and each length agrees with the release
-// track at that place, return the release's disc and track for each file.
-export function discRenumbering(albumTracks, files) {
+// Aurral takes an album only when it can pair every file with a release
+// track by title, artist, place, and length. Rips are often tagged with other
+// wording ("Symphony No. 2 ... (Arr. for 2 Pianos) - III. Adagio" for
+// "Symphony no. 2 in E minor, op. 27: 3. Adagio"), the performers as artist,
+// or, for a multi-disc album, every track on one disc. When the folder lines
+// up with the release track for track (as many files as tracks, in order, and
+// each length within 2 seconds of its track), return the release's place and
+// title for each file, so the copies can be tagged the way a tagger would.
+export function releasePlaces(albumTracks, files) {
   const release = [...(albumTracks ?? [])]
     .filter((t) => t.trackNumber)
     .sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || a.trackNumber - b.trackNumber);
-  const discs = new Set(release.map((t) => t.discNumber ?? 1));
-  if (discs.size < 2 || release.length !== files.length) return null;
+  if (release.length === 0 || release.length !== files.length) return null;
   if (!files.every((f) => f.rel.toLowerCase().endsWith(".flac") && f.tags)) return null;
-  if (files.some((f) => (parseInt(f.tags.discnumber ?? "1", 10) || 1) !== 1)) return null;
-  const numbered = files.map((f) => ({ ...f, number: parseInt(f.tags.tracknumber ?? "", 10) }));
-  const order = numbered.sort((a, b) => a.number - b.number);
-  if (!order.every((f, i) => f.number === i + 1)) return null;
+  const numbered = files.map((f) => ({
+    ...f,
+    disc: parseInt(f.tags.discnumber ?? "", 10) || 1,
+    number: parseInt(f.tags.tracknumber ?? "", 10) || parseFileName(f.rel).number,
+  }));
+  if (numbered.some((f) => !f.number)) return null;
+  const order = numbered.sort((a, b) => a.disc - b.disc || a.number - b.number);
+  for (let i = 1; i < order.length; i++) {
+    if (order[i].disc === order[i - 1].disc && order[i].number === order[i - 1].number) return null;
+  }
   let timed = 0;
   for (let i = 0; i < order.length; i++) {
     const want = release[i].durationMs;
     const have = order[i].tags.ms;
     if (want && have) {
-      if (Math.abs(want - have) > 3000) return null;
+      if (Math.abs(want - have) > 2000) return null;
       timed++;
     }
   }
   if (timed < order.length * 0.8) return null;
+  const discs = new Set(release.map((t) => t.discNumber ?? 1));
   const perDisc = {};
   for (const t of release) perDisc[t.discNumber ?? 1] = (perDisc[t.discNumber ?? 1] ?? 0) + 1;
   return new Map(
     order.map((f, i) => {
-      const disc = release[i].discNumber ?? 1;
-      return [f.rel, { disc, track: release[i].trackNumber, tracks: perDisc[disc], discs: discs.size }];
+      const t = release[i];
+      const disc = t.discNumber ?? 1;
+      return [f.rel, { disc, track: t.trackNumber, tracks: perDisc[disc], discs: discs.size, title: t.title }];
     }),
   );
 }
 
-const NUMBER_KEYS = ["DISCNUMBER", "TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS", "DISCTOTAL", "TOTALDISCS"];
-function renumber(place) {
-  return (comments) => [
-    ...comments.filter((c) => !NUMBER_KEYS.includes(c.slice(0, c.indexOf("=")).toUpperCase())),
-    `DISCNUMBER=${place.disc}`,
-    `TRACKNUMBER=${place.track}`,
-    `TRACKTOTAL=${place.tracks}`,
-    `DISCTOTAL=${place.discs}`,
-  ];
+const PLACE_KEYS = ["DISCNUMBER", "TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS", "DISCTOTAL", "TOTALDISCS", "TITLE", "ALBUM"];
+
+// Tags a copy with its release place and title, the album's title, and the
+// album's artist, keeping the file's own artists as PERFORMER and its own
+// title as SUBTITLE when it differs.
+function releaseTags(place, album) {
+  return (comments) => {
+    const keyOf = (c) => c.slice(0, c.indexOf("=")).toUpperCase();
+    const valueOf = (c) => c.slice(c.indexOf("=") + 1);
+    const oldTitle = comments.find((c) => keyOf(c) === "TITLE");
+    let out = comments.filter((c) => !PLACE_KEYS.includes(keyOf(c)));
+    if (album?.artist) {
+      const performers = new Set(out.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
+      const credited = out.filter((c) => ["ARTIST", "ALBUMARTIST"].includes(keyOf(c))).map(valueOf);
+      out = out.filter((c) => !["ARTIST", "ALBUMARTIST"].includes(keyOf(c)));
+      for (const name of credited) {
+        if (name !== album.artist && !performers.has(name)) {
+          performers.add(name);
+          out.push(`PERFORMER=${name}`);
+        }
+      }
+      out.push(`ARTIST=${album.artist}`, `ALBUMARTIST=${album.artist}`);
+    }
+    if (oldTitle && place.title && valueOf(oldTitle) !== place.title && !out.some((c) => keyOf(c) === "SUBTITLE")) {
+      out.push(`SUBTITLE=${valueOf(oldTitle)}`);
+    }
+    out.push(
+      `TITLE=${place.title ?? (oldTitle ? valueOf(oldTitle) : "")}`,
+      `DISCNUMBER=${place.disc}`,
+      `TRACKNUMBER=${place.track}`,
+      `TRACKTOTAL=${place.tracks}`,
+      `DISCTOTAL=${place.discs}`,
+    );
+    if (album?.title) out.push(`ALBUM=${album.title}`);
+    if (album?.releaseMbid && !out.some((c) => keyOf(c) === "MUSICBRAINZ_ALBUMID")) {
+      out.push(`MUSICBRAINZ_ALBUMID=${album.releaseMbid}`);
+    }
+    return out;
+  };
 }
 
 function clock(ms) {
@@ -1137,19 +1177,18 @@ export default {
         for (const rel of wanted) {
           infos.push({ rel, tags: path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)) : null });
         }
-        const places = several ? null : discRenumbering(album?.tracks, infos);
+        const places = several ? null : releasePlaces(album?.tracks, infos);
         if (places) {
-          const discs = [...new Set([...places.values()].map((p) => p.disc))].length;
-          console.log(`${path.basename(folder)} numbers its ${wanted.length} tracks as one disc; numbering the copies as the release's ${discs} discs`);
+          console.log(`${path.basename(folder)} lines up with the release track for track; tagging the copies with the release's titles, places and the album's artist`);
         }
         for (const rel of wanted) {
           const from = path.join(folder, rel);
           const to = path.join(into, rel);
           if (!inside(folder, from)) continue;
           await mkdir(path.dirname(to), { recursive: true });
-          // A renumbered copy is written fresh, never hardlinked, so the
+          // A retagged copy is written fresh, never hardlinked, so the
           // import folder's file keeps its own tags.
-          if (places?.has(rel) && (await copyFlacWithComments(from, to, renumber(places.get(rel))))) {
+          if (places?.has(rel) && (await copyFlacWithComments(from, to, releaseTags(places.get(rel), album)))) {
             copied++;
             continue;
           }
@@ -1169,9 +1208,9 @@ export default {
           if (tags) {
             console.log(
               `${path.basename(folder)}/${rel}: ${clock(tags.ms)}, disc ${tags.discnumber ?? "-"}, track ${tags.tracknumber ?? "-"}, ` +
-                `title "${tags.title ?? "-"}", album "${tags.album ?? "-"}", album artist "${tags.albumartist ?? tags.artist ?? "-"}"` +
+                `title "${tags.title ?? "-"}", album "${tags.album ?? "-"}", artist "${tags.artist ?? "-"}", album artist "${tags.albumartist ?? "-"}"` +
                 (tags.musicbrainz_albumid ? `, release ${tags.musicbrainz_albumid}` : "") +
-                (places?.has(rel) ? `; copy numbered disc ${places.get(rel).disc}, track ${places.get(rel).track}` : ""),
+                (places?.has(rel) ? `; copy tagged disc ${places.get(rel).disc}, track ${places.get(rel).track}, "${places.get(rel).title}"` : ""),
             );
           }
         }
