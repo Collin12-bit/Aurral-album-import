@@ -601,8 +601,11 @@ export async function copyWithArtist(from, to, artist) {
     const keyOf = (comment) => comment.slice(0, comment.indexOf("=")).toUpperCase();
     const valueOf = (comment) => comment.slice(comment.indexOf("=") + 1);
     const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
-    const credited = comments.filter((c) => ["ARTIST", "ALBUMARTIST"].includes(keyOf(c))).map(valueOf);
-    const kept = comments.filter((c) => !["ARTIST", "ALBUMARTIST"].includes(keyOf(c)));
+    // Aurral reads a file's artists from ARTISTS too, so those move to
+    // PERFORMER with the rest: a leftover "Carlos Kleiber" there makes the
+    // copy's artist only partly match the requested one.
+    const credited = comments.filter((c) => ["ARTIST", "ALBUMARTIST", "ARTISTS"].includes(keyOf(c))).map(valueOf);
+    const kept = comments.filter((c) => !["ARTIST", "ALBUMARTIST", "ARTISTS", "MUSICBRAINZ_ARTISTID", "MUSICBRAINZ_ALBUMARTISTID"].includes(keyOf(c)));
     for (const name of credited) {
       if (name !== artist && !performers.has(name)) {
         performers.add(name);

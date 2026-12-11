@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, watchClaimedAlbum, WATCH, lengthForReview } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim, watchClaimedAlbum, WATCH, lengthForReview, copyWithArtist, copyFlacWithComments } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -468,4 +468,19 @@ test("a file at the track's place states no length when only the review queue wo
   assert.equal(lengthForReview(635037, 639000), 635037, "4 seconds off: stated, Aurral downloads it and sends it to review");
   assert.equal(lengthForReview(600000, 639000), 600000, "39 seconds off: stated, so Aurral turns it down");
   assert.equal(lengthForReview(635037, null), 635037);
+});
+
+test("the artist rewrite moves ARTISTS to PERFORMER, so the copy names only the requested artist", async () => {
+  const from = put("Artists Tag/05 Seventh.flac", flac({ TITLE: "Seventh", ARTIST: "Ludwig van Beethoven", ARTISTS: "Carlos Kleiber", MUSICBRAINZ_ARTISTID: "id-1", ALBUM: "Fifth and Seventh" }));
+  const dir = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  const to = path.join(dir, "05 Seventh.flac");
+  assert.equal(await copyWithArtist(from, to, "Beethoven; Wiener Philharmoniker, Carlos Kleiber"), true);
+  let comments = [];
+  await copyFlacWithComments(to, path.join(dir, "read.flac"), (c) => (comments = c));
+  const keys = (k) => comments.filter((c) => c.startsWith(`${k}=`)).map((c) => c.slice(k.length + 1));
+  assert.deepEqual(keys("ARTIST"), ["Beethoven; Wiener Philharmoniker, Carlos Kleiber"]);
+  assert.deepEqual(keys("ARTISTS"), []);
+  assert.deepEqual(keys("MUSICBRAINZ_ARTISTID"), []);
+  assert.deepEqual(keys("PERFORMER").sort(), ["Carlos Kleiber", "Ludwig van Beethoven"]);
+  assert.deepEqual(keys("TITLE"), ["Seventh"]);
 });
