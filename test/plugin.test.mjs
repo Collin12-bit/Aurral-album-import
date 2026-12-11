@@ -217,6 +217,31 @@ test("tags copies with the release's titles and the album's artist", async () =>
   const source = await readInfo(path.join(root, `Two Pianos/01. ${files[0]}.flac`));
   assert.equal(source.title, files[0], "the import folder's file is unchanged");
 
+  // With Aurral's API, each copy carries its own track's credit and recording.
+  const credited = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    assert.match(String(url), /release-group\/rg-1\/tracks\?release=3599cefd/);
+    const body = album.tracks.map((t, i) => ({
+      discNumber: 1,
+      trackNumber: t.trackNumber,
+      releaseMbid: album.releaseMbid,
+      mbid: `rec-${i + 1}`,
+      credits: [{ name: i === 0 ? "Sergei Rachmaninoff" : "Other Composer", mbid: `art-${i}`, joinPhrase: "" }],
+    }));
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  try {
+    const api = { url: "http://aurral/api", key: "k" };
+    await plugin.downloadSource.downloadAlbum({ settings, api, result, album: { ...album, releaseGroupMbid: "rg-1" }, directory: credited });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const second = await readInfo(path.join(credited, `02. ${files[1]}.flac`));
+  assert.equal(second.artist, "Other Composer");
+  assert.equal(second.albumartist, "Rachmaninoff");
+  assert.equal(second.musicbrainz_trackid, "rec-2");
+
   // One length more than 2 seconds off: the files keep their own tags.
   const off = { ...album, tracks: album.tracks.map((t, i) => (i === 1 ? { ...t, durationMs: 9000 } : t)) };
   const other = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));

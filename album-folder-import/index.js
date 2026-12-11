@@ -308,7 +308,7 @@ function fileCount(plan) {
 
 // ---------- reading tags ----------
 
-const TAG_KEYS = ["ALBUM", "ALBUMARTIST", "ARTIST", "DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_ALBUMID"];
+const TAG_KEYS = ["ALBUM", "ALBUMARTIST", "ARTIST", "DISCNUMBER", "TRACKNUMBER", "TITLE", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_TRACKID"];
 
 // Reads a file's length and its album, artist, disc, track, and title tags from
 // FLAC, MP3 (ID3v2), or MP4/M4A files. Returns null for other formats or when
@@ -748,6 +748,34 @@ const PLACE_KEYS = ["DISCNUMBER", "TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS", "D
 // Tags a copy with its release place and title, the album's title, and the
 // album's artist, keeping the file's own artists as PERFORMER and its own
 // title as SUBTITLE when it differs.
+// Each track's credits and recording on the release, from Aurral, keyed by
+// "disc-track". Null when Aurral's API isn't available or doesn't answer.
+export async function releaseCredits(api, album) {
+  if (!api || !album?.releaseGroupMbid || !album?.releaseMbid) return null;
+  try {
+    const tracks = await callApi(
+      api,
+      `/artists/release-group/${encodeURIComponent(album.releaseGroupMbid)}/tracks?release=${encodeURIComponent(album.releaseMbid)}`,
+    );
+    if (!Array.isArray(tracks)) return null;
+    const credits = new Map();
+    for (const t of tracks) {
+      if (t?.releaseMbid && t.releaseMbid !== album.releaseMbid) return null;
+      const list = Array.isArray(t?.credits) ? t.credits.filter((c) => c?.name) : [];
+      credits.set(`${t.discNumber ?? 1}-${t.trackNumber}`, {
+        artist: list.map((c) => `${c.name}${c.joinPhrase ?? ""}`).join("").trim() || null,
+        names: list.map((c) => c.name),
+        artistMbids: list.map((c) => c.mbid).filter(Boolean),
+        recordingMbid: t?.mbid ?? null,
+      });
+    }
+    return credits;
+  } catch (error) {
+    console.log(`couldn't read the release's track credits from Aurral: ${error?.message ?? error}`);
+    return null;
+  }
+}
+
 function releaseTags(place, album) {
   return (comments) => {
     const keyOf = (c) => c.slice(0, c.indexOf("=")).toUpperCase();
@@ -764,7 +792,17 @@ function releaseTags(place, album) {
           out.push(`PERFORMER=${name}`);
         }
       }
-      out.push(`ARTIST=${album.artist}`, `ALBUMARTIST=${album.artist}`);
+      // The track's own credit when Aurral gave one: a release can hold
+      // other composers' pieces, each credited to its composer.
+      const artist = place.credit?.artist || album.artist;
+      out = out.filter((c) => !["ARTISTS", "MUSICBRAINZ_ARTISTID"].includes(keyOf(c)));
+      out.push(`ARTIST=${artist}`, `ALBUMARTIST=${album.artist}`);
+      for (const name of place.credit?.names ?? []) out.push(`ARTISTS=${name}`);
+      for (const id of place.credit?.artistMbids ?? []) out.push(`MUSICBRAINZ_ARTISTID=${id}`);
+    }
+    if (place.credit?.recordingMbid) {
+      out = out.filter((c) => keyOf(c) !== "MUSICBRAINZ_TRACKID");
+      out.push(`MUSICBRAINZ_TRACKID=${place.credit.recordingMbid}`);
     }
     if (oldTitle && place.title && valueOf(oldTitle) !== place.title && !out.some((c) => keyOf(c) === "SUBTITLE")) {
       out.push(`SUBTITLE=${valueOf(oldTitle)}`);
@@ -1143,7 +1181,7 @@ export default {
       return { path: path.basename(file) };
     },
 
-    async searchAlbum({ settings, album }) {
+    async searchAlbum({ settings, api, album }) {
       const root = await importRoot(settings);
       const plans = await planImports(root, album);
       // Aurral takes an album only when every track of the release pairs with
@@ -1168,7 +1206,9 @@ export default {
         const tagged =
           plan.parts.length === 1 &&
           releasePlaces(album?.tracks, await fileInfos(plan.parts[0].dir, plan.parts[0].files ?? []));
-        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"}` : id });
+        // With Aurral's API the copies also carry each track's own credit.
+        const scheme = api && album?.releaseGroupMbid && album?.releaseMbid ? ";credits" : "";
+        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"}${scheme}` : id });
       }
       return offers.map(({ plan, id }) => ({
         id,
@@ -1182,7 +1222,7 @@ export default {
       }));
     },
 
-    async downloadAlbum({ settings, result, album, directory }) {
+    async downloadAlbum({ settings, api, result, album, directory }) {
       const root = await importRoot(settings);
       // Older results carried one folder: take all its files.
       const parts = result?.data?.parts ?? [{ dir: result?.data?.folder, files: null }];
@@ -1201,6 +1241,10 @@ export default {
         const into = several ? path.join(directory, path.basename(folder)) : directory;
         const infos = await fileInfos(folder, wanted);
         const places = several ? null : releasePlaces(album?.tracks, infos);
+        const credits = places ? await releaseCredits(api, album) : null;
+        if (places && credits) {
+          for (const place of places.values()) place.credit = credits.get(`${place.disc}-${place.track}`) ?? null;
+        }
         if (places) {
           console.log(`${path.basename(folder)} lines up with the release track for track; tagging the copies with the release's titles, places and the album's artist`);
         }
@@ -1233,7 +1277,7 @@ export default {
               `${path.basename(folder)}/${rel}: ${clock(tags.ms)}, disc ${tags.discnumber ?? "-"}, track ${tags.tracknumber ?? "-"}, ` +
                 `title "${tags.title ?? "-"}", album "${tags.album ?? "-"}", artist "${tags.artist ?? "-"}", album artist "${tags.albumartist ?? "-"}"` +
                 (tags.musicbrainz_albumid ? `, release ${tags.musicbrainz_albumid}` : "") +
-                (places?.has(rel) ? `; copy tagged disc ${places.get(rel).disc}, track ${places.get(rel).track}, "${places.get(rel).title}"` : ""),
+                (places?.has(rel) ? `; copy tagged disc ${places.get(rel).disc}, track ${places.get(rel).track}, "${places.get(rel).title}"${places.get(rel).credit?.artist ? `, artist "${places.get(rel).credit.artist}"` : ""}` : ""),
             );
           }
         }
