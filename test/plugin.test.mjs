@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, releasePlaces } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, releasePlaces, saveClaim } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -247,4 +247,30 @@ test("tags copies with the release's titles and the album's artist", async () =>
   const other = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
   await plugin.downloadSource.downloadAlbum({ settings, result, album: off, directory: other });
   assert.equal((await readInfo(path.join(other, `01. ${files[0]}.flac`))).title, files[0]);
+});
+
+test("takes the folder chosen with Import from folder, its files in order", async () => {
+  const names = ["Erste", "Zweite", "Dritte"];
+  names.forEach((t, i) =>
+    put(`Chosen/0${i + 1} ${t}.flac`, flac({ TITLE: t, ARTIST: "Somebody", TRACKNUMBER: i + 1 }, 3 + i)),
+  );
+  const album = {
+    artist: "Composer",
+    title: "Something Else Entirely",
+    releaseMbid: "rel-1",
+    releaseGroupMbid: "rg-chosen",
+    // Lengths far from the files': only the person's choice ties them.
+    tracks: ["First", "Second", "Third"].map((title, i) => ({ title, discNumber: 1, trackNumber: i + 1, durationMs: 60000 })),
+  };
+  const dataFolder = mkdtempSync(path.join(os.tmpdir(), "afi-data-"));
+  assert.deepEqual(await plugin.downloadSource.searchAlbum({ settings, dataFolder, album, upgrade: null }), []);
+  await saveClaim(dataFolder, album, [{ dir: path.join(root, "Chosen"), files: null }]);
+  const [best] = await plugin.downloadSource.searchAlbum({ settings, dataFolder, album, upgrade: null });
+  assert.equal(best.data.claimed, true);
+  assert.match(best.id, /;claimed$/);
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
+  const second = await readInfo(path.join(directory, "1-02 Second.flac"));
+  assert.equal(second.title, "Second");
+  assert.equal(second.tracknumber, "2");
 });

@@ -7,7 +7,7 @@
 //  - menu actions that find the folder and request the album, so every missing
 //    track comes in at once instead of one manual import at a time.
 
-import { readdir, stat, mkdir, copyFile, link, open } from "node:fs/promises";
+import { readdir, stat, mkdir, copyFile, link, open, readFile, writeFile } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
@@ -705,7 +705,9 @@ async function fileInfos(folder, rels) {
   return infos;
 }
 
-export function releasePlaces(albumTracks, files) {
+// With { claimed: true } the person said the folder is this album, so its
+// files take the release's places in order whatever their lengths.
+export function releasePlaces(albumTracks, files, { claimed = false } = {}) {
   const release = [...(albumTracks ?? [])]
     .filter((t) => t.trackNumber)
     .sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || a.trackNumber - b.trackNumber);
@@ -722,7 +724,7 @@ export function releasePlaces(albumTracks, files) {
     if (order[i].disc === order[i - 1].disc && order[i].number === order[i - 1].number) return null;
   }
   let timed = 0;
-  for (let i = 0; i < order.length; i++) {
+  for (let i = 0; i < order.length && !claimed; i++) {
     const want = release[i].durationMs;
     const have = order[i].tags.ms;
     if (want && have) {
@@ -730,7 +732,7 @@ export function releasePlaces(albumTracks, files) {
       timed++;
     }
   }
-  if (timed < order.length * 0.8) return null;
+  if (!claimed && timed < order.length * 0.8) return null;
   const discs = new Set(release.map((t) => t.discNumber ?? 1));
   const perDisc = {};
   for (const t of release) perDisc[t.discNumber ?? 1] = (perDisc[t.discNumber ?? 1] ?? 0) + 1;
@@ -845,6 +847,49 @@ function clock(ms) {
 }
 
 // ---------- settings and helpers ----------
+
+// Folders a person chose for an album with Import from folder, kept in the
+// plugin's data folder so the download that follows takes that folder.
+const CLAIMS_FILE = "claims.json";
+const CLAIM_DAYS = 30;
+
+function claimKeys(album) {
+  const keys = [];
+  if (album?.releaseGroupMbid) keys.push(`rg:${album.releaseGroupMbid}`);
+  if (album?.title) keys.push(`name:${normalize(album.artist ?? "")}|${normalize(album.title)}`);
+  return keys;
+}
+
+async function readClaims(dataFolder) {
+  if (!dataFolder) return {};
+  try {
+    const claims = JSON.parse(await readFile(path.join(dataFolder, CLAIMS_FILE), "utf8"));
+    return claims && typeof claims === "object" ? claims : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveClaim(dataFolder, album, parts) {
+  if (!dataFolder) return;
+  const claims = await readClaims(dataFolder);
+  const cutoff = Date.now() - CLAIM_DAYS * 86400000;
+  for (const [key, claim] of Object.entries(claims)) if (!(claim?.at > cutoff)) delete claims[key];
+  const claim = { parts: parts.map((p) => ({ dir: p.dir, files: p.files ?? null })), title: album.title, at: Date.now() };
+  for (const key of claimKeys(album)) claims[key] = claim;
+  await mkdir(dataFolder, { recursive: true });
+  await writeFile(path.join(dataFolder, CLAIMS_FILE), JSON.stringify(claims, null, 1));
+}
+
+export async function findClaim(dataFolder, album) {
+  const claims = await readClaims(dataFolder);
+  const cutoff = Date.now() - CLAIM_DAYS * 86400000;
+  for (const key of claimKeys(album)) {
+    const claim = claims[key];
+    if (claim?.at > cutoff && Array.isArray(claim.parts) && claim.parts.length) return claim;
+  }
+  return null;
+}
 
 async function importRoot(settings) {
   const root = String(settings.importFolder ?? "").trim();
@@ -1014,7 +1059,7 @@ export default {
   },
 
   actions: {
-    async "import-album"({ settings, api, album }) {
+    async "import-album"({ settings, api, album, dataFolder }) {
       const root = await importRoot(settings);
       const missing = album.tracks.filter((t) => !t.path);
       if (missing.length === 0) return { message: `${album.title} has every track already.` };
@@ -1034,6 +1079,10 @@ export default {
 
       if (settings.previewOnly) return { message: `${found} Preview only is on, so nothing was imported.` };
 
+      // The person picked this album: the download that follows takes this
+      // folder, its files in order, without guessing again.
+      await saveClaim(dataFolder, album, best.parts);
+      console.log(`${album.title}: claimed ${describe(best, root)} for this album`);
       const { info, answer } = await requestAlbum(api, album.id);
       console.log(`requested album ${album.id} from ${describe(best, root)}: ${JSON.stringify(answer)?.slice(0, 500)}`);
       const extra = await requestUnlistedTracks(api, info);
@@ -1197,9 +1246,22 @@ export default {
       return { path: path.basename(file) };
     },
 
-    async searchAlbum({ settings, api, album }) {
+    async searchAlbum({ settings, api, album, dataFolder }) {
       const root = await importRoot(settings);
       const plans = await planImports(root, album);
+      const claim = await findClaim(dataFolder, album);
+      if (claim && claim.parts.every((p) => inside(root, path.resolve(p.dir)))) {
+        const parts = [];
+        for (const part of claim.parts) {
+          const entry = (await findAlbumFolders(path.resolve(part.dir))).find((f) => f.dir === path.resolve(part.dir));
+          if (!entry) break;
+          parts.push({ dir: entry.dir, files: part.files ? part.files.filter((f) => entry.files.includes(f)) : entry.files });
+        }
+        if (parts.length === claim.parts.length) {
+          const same = (plan) => plan.parts.map((p) => p.dir).join("|") === parts.map((p) => p.dir).join("|");
+          plans.splice(0, plans.length, { parts, score: 1, claimed: true }, ...plans.filter((plan) => !same(plan)));
+        }
+      }
       // Aurral takes an album only when every track of the release pairs with
       // a file, so a folder with fewer files can't be the album. Leave those to
       // the track-by-track searches, which take each file that is there.
@@ -1210,7 +1272,7 @@ export default {
       }
       console.log(
         `album search for ${album?.artist ?? "?"} - ${album?.title ?? "?"} (${needed} tracks): ` +
-          (whole.length ? `offered ${whole.slice(0, 5).map((plan) => describe(plan, root)).join("; ")}` : "no folder holds it"),
+          (whole.length ? `offered ${whole.slice(0, 5).map((plan) => describe(plan, root) + (plan.claimed ? " (the folder you chose)" : "")).join("; ")}` : "no folder holds it"),
       );
       const offers = [];
       for (const plan of whole.slice(0, 5)) {
@@ -1221,10 +1283,11 @@ export default {
         // an earlier version handed over, so they get an id of their own.
         const tagged =
           plan.parts.length === 1 &&
-          releasePlaces(album?.tracks, await fileInfos(plan.parts[0].dir, plan.parts[0].files ?? []));
+          releasePlaces(album?.tracks, await fileInfos(plan.parts[0].dir, plan.parts[0].files ?? []), { claimed: plan.claimed });
         // COPY_SCHEME changes whenever the copies are written differently.
         const credits = api && album?.releaseGroupMbid && album?.releaseMbid ? ";credits" : "";
-        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"};copies=${COPY_SCHEME}${credits}` : id });
+        const claimed = plan.claimed ? ";claimed" : "";
+        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"};copies=${COPY_SCHEME}${credits}${claimed}` : id });
       }
       return offers.map(({ plan, id }) => ({
         id,
@@ -1234,7 +1297,7 @@ export default {
         artist: album.artist ?? "Unknown",
         trackCount: fileCount(plan),
         format: mainFormat(plan.parts.flatMap((p) => p.files)),
-        data: { parts: plan.parts },
+        data: { parts: plan.parts, claimed: plan.claimed === true },
       }));
     },
 
@@ -1256,13 +1319,17 @@ export default {
         // Keep each disc in its own folder so Aurral can tell the discs apart.
         const into = several ? path.join(directory, path.basename(folder)) : directory;
         const infos = await fileInfos(folder, wanted);
-        const places = several ? null : releasePlaces(album?.tracks, infos);
+        const places = several ? null : releasePlaces(album?.tracks, infos, { claimed: result?.data?.claimed === true });
         const credits = places ? await releaseCredits(api, album) : null;
         if (places && credits) {
           for (const place of places.values()) place.credit = credits.get(`${place.disc}-${place.track}`) ?? null;
         }
         if (places) {
-          console.log(`${path.basename(folder)} lines up with the release track for track; tagging the copies with the release's titles, places and the album's artist`);
+          console.log(
+            result?.data?.claimed === true
+              ? `${path.basename(folder)} is the folder you chose for ${album?.title}; its files take the release's tracks in order, tagged with the release's titles, places and credits`
+              : `${path.basename(folder)} lines up with the release track for track; tagging the copies with the release's titles, places and the album's artist`,
+          );
         }
         for (const rel of wanted) {
           const from = path.join(folder, rel);

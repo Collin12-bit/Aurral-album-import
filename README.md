@@ -6,6 +6,8 @@ Import a whole album from a folder at once instead of importing each missing tra
 
 1. Point the plugin at the folder that holds your albums, the **Import folder** setting. It can be one album's folder or a folder of albums up to four levels deep, like `Artist/Album` or `Artist - Album (1998) [FLAC]/CD1`.
 2. On an album with missing tracks, choose **Import from folder**. The plugin finds the folder that matches the album by its name, its artist, and the track names in its file names. Then it asks Aurral to fetch the album.
+
+   Choosing **Import from folder** tells the plugin the folder is that album. For the next 30 days, when Aurral fetches the album, the plugin offers that folder first. When the folder holds one FLAC file per track of the release, the copies take the release's tracks in the folder's own order (by disc and track tags, or file names). Each copy is named and tagged with its track's title, disc and track number, composer and recording from Aurral, whatever the file was called or how long it runs. Your files in the import folder are never changed.
 3. The plugin is also a download source, first in line. It hands that folder's audio files to Aurral. Aurral matches each file to the album's tracks, checks it like any download, and files it in the Library. Files that don't match go to the review queue as usual.
 
 Multi-disc albums whose discs landed in separate folders, such as `CD 01` and `CD 03` side by side in a downloads folder, import in one go. From a disc folder that also holds another album's files, the plugin takes only the files named for this album's tracks. Track names are compared with and without catalog numbers, so a file named `07 Prometheus.flac` matches `Prometheus, op. 60`.
