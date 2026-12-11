@@ -23,7 +23,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - name: Test
-        run: node --test test/
+        run: node --test test/plugin.test.mjs
       - name: Build zip
         run: cd album-folder-import && zip -r ../album-folder-import.zip manifest.json index.js
       - name: Attach to release

@@ -42,4 +42,4 @@ Choosing **Import from folder** tells the plugin that folder *is* the album, and
 
 ## Development
 
-`album-folder-import/index.js` has no dependencies and needs no build step. Run the tests with `node --test test/`.
+`album-folder-import/index.js` has no dependencies and needs no build step. Run the tests with `node --test test/plugin.test.mjs`.
