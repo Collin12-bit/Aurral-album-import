@@ -1443,16 +1443,17 @@ async function claimedTrackResult(root, dataFolder, track) {
   };
 }
 
-// Aurral drops a search result whose stated length is more than 2 seconds
+// Aurral drops a search result whose stated length is more than 10 seconds
 // off before downloading it, but a downloaded file whose measured length is
 // up to 30 seconds off, with the right title and artist, goes to the review
 // queue. A file at the track's own place on its album states no length in
-// that window, so Aurral measures it and asks the person.
+// that window, so Aurral measures it and asks the person. Closer files keep
+// their length: Aurral downloads them and its own check sends them to review.
 export function lengthForReview(fileMs, trackMs) {
   if (!fileMs) return null;
   if (!trackMs) return fileMs;
   const gap = Math.abs(fileMs - trackMs);
-  return gap > 2000 && gap <= 30000 ? null : fileMs;
+  return gap > 10000 && gap <= 30000 ? null : fileMs;
 }
 
 // Tags for a claimed file offered to one track: the track's title, artist and

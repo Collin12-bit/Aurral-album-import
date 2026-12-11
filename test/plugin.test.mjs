@@ -464,8 +464,8 @@ test("a track search for a claimed album offers the file at its place, tagged fo
 });
 
 test("a file at the track's place states no length when only the review queue would take it", () => {
-  assert.equal(lengthForReview(635037, 639000), null, "4 seconds off: Aurral measures it after download");
-  assert.equal(lengthForReview(639500, 639000), 639500, "within 2 seconds: stated as is");
+  assert.equal(lengthForReview(624000, 639000), null, "15 seconds off: Aurral would drop it, so it measures it after download");
+  assert.equal(lengthForReview(635037, 639000), 635037, "4 seconds off: stated, Aurral downloads it and sends it to review");
   assert.equal(lengthForReview(600000, 639000), 600000, "39 seconds off: stated, so Aurral turns it down");
   assert.equal(lengthForReview(635037, null), 635037);
 });
