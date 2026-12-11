@@ -3,10 +3,10 @@
 // the way Aurral does. Needs no packages and no audio tools.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, releasePlaces, saveClaim } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, matchAlbum, releasePlaces, saveClaim } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -173,7 +173,7 @@ test("numbers a one-disc download as the release's discs", async () => {
     tracks: names.map((title, i) => ({ title, discNumber: i < 2 ? 1 : 2, trackNumber: i < 2 ? i + 1 : i - 1, durationMs: lengths[i] * 1000 })),
   };
   const [best] = await searchAlbum(album);
-  assert.ok(best.id.endsWith("#release=tagged;copies=3"), "retagged copies are offered under an id of their own");
+  assert.ok(best.id.endsWith("#release=tagged;copies=4"), "retagged copies are offered under an id of their own");
   const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
   await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
   const third = await readInfo(path.join(directory, "2-01 Beta One.flac"));
@@ -273,4 +273,131 @@ test("takes the folder chosen with Import from folder, its files in order", asyn
   const second = await readInfo(path.join(directory, "1-02 Second.flac"));
   assert.equal(second.title, "Second");
   assert.equal(second.tracknumber, "2");
+});
+
+// A minimal M4A: ftyp, moov (mvhd, one trak with a stco pointing into mdat,
+// udta/meta/ilst), then mdat.
+function m4a({ title, artist, album, track, seconds = 3 }) {
+  const box = (type, ...parts) => {
+    const body = Buffer.concat(parts);
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(body.length + 8);
+    head.write(type, 4, "latin1");
+    return Buffer.concat([head, body]);
+  };
+  const data = (code, payload) => {
+    const h = Buffer.alloc(8);
+    h.writeUInt32BE(code);
+    return box("data", h, payload);
+  };
+  const mvhd = Buffer.alloc(100);
+  mvhd.writeUInt32BE(1000, 12);
+  mvhd.writeUInt32BE(seconds * 1000, 16);
+  const trkn = Buffer.alloc(8);
+  trkn.writeUInt16BE(track, 2);
+  const ilst = box(
+    "ilst",
+    box("©nam", data(1, Buffer.from(title))),
+    box("©ART", data(1, Buffer.from(artist))),
+    box("©alb", data(1, Buffer.from(album))),
+    box("trkn", data(0, trkn)),
+    box("covr", data(13, Buffer.from("JPEGDATA"))),
+  );
+  const build = (offset) => {
+    const stco = Buffer.alloc(12);
+    stco.writeUInt32BE(1, 4);
+    stco.writeUInt32BE(offset, 8);
+    const trak = box("trak", box("mdia", box("minf", box("stbl", box("stco", stco)))));
+    return box("moov", box("mvhd", mvhd), trak, box("udta", box("meta", Buffer.alloc(4), ilst)));
+  };
+  const ftyp = box("ftyp", Buffer.from("M4A \0\0\0\0M4A "));
+  const moovLength = build(0).length;
+  const audioAt = ftyp.length + moovLength + 8;
+  return Buffer.concat([ftyp, build(audioAt), box("mdat", Buffer.from("AUDIODATA-AUDIODATA"))]);
+}
+
+test("retags MP3 and M4A copies the way it retags FLAC", async () => {
+  const { copyWithComments } = await import("../album-folder-import/index.js");
+  const edit = (comments) => [
+    ...comments.filter((c) => !/^(TITLE|ARTIST|TRACKNUMBER|DISCNUMBER)=/i.test(c)),
+    "TITLE=Release Title – ünïcode",
+    "ARTIST=The Composer",
+    "ALBUMARTIST=The Album Artist",
+    "TRACKNUMBER=4",
+    "TRACKTOTAL=12",
+    "DISCNUMBER=2",
+    "DISCTOTAL=2",
+    "MUSICBRAINZ_TRACKID=rec-4",
+    "MUSICBRAINZ_ALBUMID=rel-1",
+  ];
+  const out = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+
+  const mp3From = put("Retag/one.mp3", Buffer.concat([mp3({ title: "Old", artist: "Old Artist", album: "Old Album", track: 1, lengthMs: 3000 }), Buffer.from("TAG"), Buffer.alloc(125)]));
+  assert.equal(await copyWithComments(mp3From, path.join(out, "one.mp3"), edit), true);
+  const mp3Info = await readInfo(path.join(out, "one.mp3"));
+  assert.equal(mp3Info.title, "Release Title – ünïcode");
+  assert.equal(mp3Info.artist, "The Composer");
+  assert.equal(mp3Info.albumartist, "The Album Artist");
+  assert.equal(mp3Info.album, "Old Album", "tags the edit keeps stay");
+  assert.equal(mp3Info.tracknumber, "4/12");
+  assert.equal(mp3Info.discnumber, "2/2");
+  assert.equal(mp3Info.ms, 3000, "TLEN, a frame the edit doesn't see, is kept");
+  const mp3Bytes = readFileSync(path.join(out, "one.mp3"));
+  assert.ok(mp3Bytes.includes(Buffer.from("http://musicbrainz.org\0rec-4", "latin1")), "the recording goes in a MusicBrainz UFID frame");
+  assert.ok(!mp3Bytes.subarray(-128).toString("latin1").startsWith("TAG"), "the old ID3v1 tag is left out");
+  assert.ok(mp3Bytes.includes(Buffer.from([0xff, 0xfb, 0x90, 0x64])), "the audio is copied");
+
+  const m4aFrom = put("Retag/two.m4a", m4a({ title: "Old", artist: "Old Artist", album: "Old Album", track: 1 }));
+  assert.equal(await copyWithComments(m4aFrom, path.join(out, "two.m4a"), edit), true);
+  const m4aInfo = await readInfo(path.join(out, "two.m4a"));
+  assert.equal(m4aInfo.title, "Release Title – ünïcode");
+  assert.equal(m4aInfo.artist, "The Composer");
+  assert.equal(m4aInfo.albumartist, "The Album Artist");
+  assert.equal(m4aInfo.album, "Old Album");
+  assert.equal(m4aInfo.tracknumber, "4");
+  assert.equal(m4aInfo.discnumber, "2");
+  assert.equal(m4aInfo.ms, 3000);
+  const m4aBytes = readFileSync(path.join(out, "two.m4a"));
+  assert.ok(m4aBytes.includes(Buffer.from("MusicBrainz Track Id")) && m4aBytes.includes(Buffer.from("rec-4")));
+  assert.ok(m4aBytes.includes(Buffer.from("JPEGDATA")), "cover art is kept");
+  // The chunk offset still points at the audio, which moved as moov grew.
+  const stco = m4aBytes.indexOf(Buffer.from("stco"));
+  const offset = m4aBytes.readUInt32BE(stco + 12);
+  assert.equal(m4aBytes.toString("latin1", offset, offset + 9), "AUDIODATA");
+});
+
+test("retags an MP3 album folder that lines up with the release", async () => {
+  ["Prelude", "Serenade", "Nocturne"].forEach((t, i) =>
+    put(`Silver Hours/0${i + 1} ${t}.mp3`, mp3({ title: `${t} (live)`, artist: "Player", album: "Silver Hours", track: i + 1, lengthMs: 4000 + i * 1000 })),
+  );
+  const album = {
+    artist: "Composer",
+    title: "Silver Hours",
+    releaseMbid: "rel-mp3",
+    tracks: [
+      { title: "Prelude", discNumber: 1, trackNumber: 1, durationMs: 4000 },
+      { title: "Serenade", discNumber: 1, trackNumber: 2, durationMs: 5000 },
+      { title: "Nocturne", discNumber: 1, trackNumber: 3, durationMs: 6000 },
+    ],
+  };
+  const [best] = await plugin.downloadSource.searchAlbum({ settings, album, upgrade: null });
+  assert.ok(best.id.includes(";copies="), `offered as copies to retag: ${best.id}`);
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
+  const two = await readInfo(path.join(directory, "1-02 Serenade.mp3"));
+  assert.equal(two.title, "Serenade");
+  assert.equal(two.artist, "Composer");
+  assert.equal(two.tracknumber, "2/3");
+  assert.equal((await readInfo(path.join(root, "Silver Hours/02 Serenade.mp3"))).title, "Serenade (live)", "the import folder's file is unchanged");
+});
+
+test("finds a folder named for the performer when its name and track count match the release", async () => {
+  ["Serenade in A - I. Hymne", "Serenade in A - II. Romanza", "Sarcasms op. 17 - 1. Tempestoso"].forEach((t, i) =>
+    put(`Daniil Trifonov - Golden Age/0${i + 1}. ${t}.flac`, flac({ TITLE: t, ARTIST: "Daniil Trifonov", ALBUM: "Golden Age", TRACKNUMBER: String(i + 1) })),
+  );
+  const tracks = ["Serenade: Hymne", "Serenade: Romanza", "Sarcasms: Tempestoso"].map((title, i) => ({ title, discNumber: 1, trackNumber: i + 1 }));
+  const found = await matchAlbum(root, { artist: "Alexander Scriabin", title: "Golden Age", tracks });
+  assert.deepEqual(found.map((m) => path.basename(m.folder.dir)), ["Daniil Trifonov - Golden Age"]);
+  const fewer = await matchAlbum(root, { artist: "Alexander Scriabin", title: "Golden Age", tracks: [...tracks, { title: "Encore", discNumber: 1, trackNumber: 4 }] });
+  assert.equal(fewer.length, 0, "a folder with a different number of files needs more evidence");
 });

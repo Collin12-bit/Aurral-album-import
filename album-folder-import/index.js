@@ -236,7 +236,12 @@ function scoreFolder(album, folder, root) {
     // Most of the folder's files are this album's tracks, such as one disc
     // folder ("CD 01") of a box set, whatever the folder is called.
     (fileShare >= 0.6 && hits >= 3) ||
-    (folder.dir === root && fileShare >= 0.6 && hits >= 2);
+    (folder.dir === root && fileShare >= 0.6 && hits >= 2) ||
+    // The folder carries the album's name and exactly its number of tracks,
+    // though it names the performer where the release names the composer
+    // ("Daniil Trifonov - Silver Age" for Scriabin's). Copies are only made
+    // when the files' lengths line up with the release's tracks.
+    (nameScore >= 0.9 && (album.tracks?.length ?? 0) >= 3 && folder.files.length === album.tracks.length);
   // The files are named, but for none of the album's tracks: when their words
   // are mostly not the album's either, the folder is another album with a
   // similar name, like another composer's "Piano Concerto No. 1".
@@ -592,7 +597,7 @@ function cleanFolderName(name) {
 // artist; Aurral checks a file's artist against the album's, so it would turn
 // the file down. Returns false, copying nothing, when `from` isn't a FLAC file.
 export async function copyWithArtist(from, to, artist) {
-  return copyFlacWithComments(from, to, (comments) => {
+  return copyWithComments(from, to, (comments) => {
     const keyOf = (comment) => comment.slice(0, comment.indexOf("=")).toUpperCase();
     const valueOf = (comment) => comment.slice(comment.indexOf("=") + 1);
     const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
@@ -687,6 +692,481 @@ export async function copyFlacWithComments(from, to, edit) {
   return true;
 }
 
+// Copies an audio file with its tags changed by `edit`, which gets and returns
+// the tags as Vorbis-style "KEY=value" strings, whatever the format: FLAC
+// comments, MP3 ID3v2 frames, or MP4/M4A iTunes atoms. Tags the edit doesn't
+// see, such as cover art, are kept. The audio is copied as is. Returns false,
+// copying nothing, for a format or a file it can't rewrite.
+export async function copyWithComments(from, to, edit) {
+  const ext = path.extname(from).toLowerCase();
+  if (ext === ".flac") return copyFlacWithComments(from, to, edit);
+  if (ext === ".mp3") return copyMp3WithComments(from, to, edit);
+  if (MP4_EXTENSIONS.includes(ext)) return copyMp4WithComments(from, to, edit);
+  return false;
+}
+
+const MP4_EXTENSIONS = [".m4a", ".mp4", ".alac", ".aac"];
+export const TAGGABLE = [".flac", ".mp3", ...MP4_EXTENSIONS];
+
+// Writes `head`, then bytes start..end-1 of `from`, to `to`.
+async function writeWithAudio(to, head, from, start, end, tail = null) {
+  const out = await open(to, "w");
+  try {
+    await out.write(head);
+  } finally {
+    await out.close();
+  }
+  if (end > start) {
+    await pipeline(createReadStream(from, { start, end: end - 1 }), createWriteStream(to, { flags: "a" }));
+  }
+  if (tail) {
+    const again = await open(to, "a");
+    try {
+      await again.write(tail);
+    } finally {
+      await again.close();
+    }
+  }
+}
+
+// The keys an edit sees, and how each format stores them. Any other key is
+// kept in a free-form field: TXXX in ID3, "----" in MP4.
+const ID3_TEXT = { TITLE: "TIT2", ARTIST: "TPE1", ALBUMARTIST: "TPE2", ALBUM: "TALB", SUBTITLE: "TIT3" };
+const FREEFORM_NAMES = {
+  MUSICBRAINZ_ALBUMID: "MusicBrainz Album Id",
+  MUSICBRAINZ_ARTISTID: "MusicBrainz Artist Id",
+  MUSICBRAINZ_ALBUMARTISTID: "MusicBrainz Album Artist Id",
+  MUSICBRAINZ_RELEASEGROUPID: "MusicBrainz Release Group Id",
+  MUSICBRAINZ_RELEASETRACKID: "MusicBrainz Release Track Id",
+};
+const MUSICBRAINZ_UFID = "http://musicbrainz.org";
+
+function freeformKey(name) {
+  const known = Object.entries(FREEFORM_NAMES).find(([, n]) => n.toLowerCase() === name.toLowerCase());
+  if (known) return known[0];
+  if (name.toLowerCase() === "musicbrainz track id") return "MUSICBRAINZ_TRACKID";
+  return name.toUpperCase();
+}
+
+function freeformName(key) {
+  return FREEFORM_NAMES[key] ?? key;
+}
+
+// Splits "3/12" into the number and the total.
+function numberAndTotal(text) {
+  const [number, total] = String(text ?? "").split("/").map((s) => s.trim());
+  return { number: number || null, total: total || null };
+}
+
+function groupComments(comments) {
+  const values = new Map();
+  for (const c of comments) {
+    const eq = c.indexOf("=");
+    if (eq <= 0) continue;
+    const key = c.slice(0, eq).toUpperCase();
+    if (!values.has(key)) values.set(key, []);
+    values.get(key).push(c.slice(eq + 1));
+  }
+  return values;
+}
+
+// ---- MP3 (ID3v2) ----
+
+function id3Strings(body, encoding) {
+  // The NUL-separated strings of a text body in its encoding.
+  if (encoding === 1 || encoding === 2) {
+    const out = [];
+    let start = 0;
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      if (body[i] === 0 && body[i + 1] === 0) {
+        out.push(body.subarray(start, i));
+        start = i + 2;
+      }
+    }
+    out.push(body.subarray(start));
+    return out.map((part) => {
+      let data = part;
+      let bigEndian = encoding === 2;
+      if (data[0] === 0xfe && data[1] === 0xff) {
+        bigEndian = true;
+        data = data.subarray(2);
+      } else if (data[0] === 0xff && data[1] === 0xfe) {
+        bigEndian = false;
+        data = data.subarray(2);
+      }
+      data = Buffer.from(data.subarray(0, data.length - (data.length % 2)));
+      if (bigEndian) data.swap16();
+      return data.toString("utf16le");
+    });
+  }
+  return body.toString(encoding === 3 ? "utf8" : "latin1").split("\0");
+}
+
+function readId3Frames(tag, major) {
+  const frames = [];
+  let o = 0;
+  while (o + 10 <= tag.length) {
+    const id = tag.toString("latin1", o, o + 4);
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const size = major === 4 ? synchsafe(tag, o + 4) : tag.readUInt32BE(o + 4);
+    if (o + 10 + size > tag.length) break;
+    frames.push({ id, flags: tag.subarray(o + 8, o + 10), body: tag.subarray(o + 10, o + 10 + size) });
+    o += 10 + size;
+  }
+  return frames;
+}
+
+function synchsafeBytes(n) {
+  return Buffer.from([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f]);
+}
+
+function id3Frame(id, body, major) {
+  const head = Buffer.alloc(10);
+  head.write(id, 0, "latin1");
+  if (major === 4) synchsafeBytes(body.length).copy(head, 4);
+  else head.writeUInt32BE(body.length, 4);
+  return Buffer.concat([head, body]);
+}
+
+// A text value in the tag's encoding: UTF-8 in ID3v2.4, UTF-16 in ID3v2.3.
+function id3Encode(text, major) {
+  if (major === 4) return Buffer.from(text, "utf8");
+  return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+}
+
+function id3Nul(major) {
+  return Buffer.alloc(major === 4 ? 1 : 2);
+}
+
+function id3TextFrame(id, values, major) {
+  const encoding = Buffer.from([major === 4 ? 3 : 1]);
+  const text = major === 4 ? values.join("\0") : values.join("/");
+  return id3Frame(id, Buffer.concat([encoding, id3Encode(text, major)]), major);
+}
+
+function id3UserFrame(name, values, major) {
+  const encoding = Buffer.from([major === 4 ? 3 : 1]);
+  const value = major === 4 ? values.join("\0") : values.join("/");
+  return id3Frame("TXXX", Buffer.concat([encoding, id3Encode(name, major), id3Nul(major), id3Encode(value, major)]), major);
+}
+
+export async function copyMp3WithComments(from, to, edit) {
+  const handle = await open(from, "r");
+  let major = 4;
+  let kept = [];
+  let audioStart = 0;
+  let audioEnd;
+  const comments = [];
+  try {
+    const { size: fileSize } = await handle.stat();
+    audioEnd = fileSize;
+    const head = await readAt(handle, 0, 10);
+    if (head.length === 10 && head.toString("latin1", 0, 3) === "ID3") {
+      const version = head[3];
+      const flags = head[5];
+      const size = synchsafe(head, 6);
+      audioStart = 10 + size + (flags & 0x10 ? 10 : 0);
+      // Keep the old frames only from a plain ID3v2.3 or v2.4 tag; others,
+      // such as v2.2 or a tag with unsynchronisation, are replaced whole.
+      if ((version === 3 || version === 4) && !(flags & 0x80)) {
+        major = version;
+        let tag = await readAt(handle, 10, size);
+        if (flags & 0x40) tag = tag.subarray(version === 4 ? synchsafe(tag, 0) : tag.readUInt32BE(0) + 4);
+        for (const frame of readId3Frames(tag, version)) {
+          const encoding = frame.body[0];
+          const textKey = Object.keys(ID3_TEXT).find((k) => ID3_TEXT[k] === frame.id);
+          // A frame with compression, encryption or its own unsynchronisation
+          // is kept as it is.
+          const plain = frame.flags[1] === 0;
+          if (plain && textKey) {
+            for (const v of id3Strings(frame.body.subarray(1), encoding)) if (v) comments.push(`${textKey}=${v}`);
+          } else if (plain && (frame.id === "TRCK" || frame.id === "TPOS")) {
+            const [text] = id3Strings(frame.body.subarray(1), encoding);
+            const { number, total } = numberAndTotal(text);
+            const [n, t] = frame.id === "TRCK" ? ["TRACKNUMBER", "TRACKTOTAL"] : ["DISCNUMBER", "DISCTOTAL"];
+            if (number) comments.push(`${n}=${number}`);
+            if (total) comments.push(`${t}=${total}`);
+          } else if (plain && frame.id === "TXXX") {
+            const [name, ...values] = id3Strings(frame.body.subarray(1), encoding);
+            const key = freeformKey(name);
+            for (const v of values) if (v) comments.push(`${key}=${v}`);
+          } else if (plain && frame.id === "UFID" && frame.body.toString("latin1", 0, MUSICBRAINZ_UFID.length + 1) === `${MUSICBRAINZ_UFID}\0`) {
+            comments.push(`MUSICBRAINZ_TRACKID=${frame.body.toString("latin1", MUSICBRAINZ_UFID.length + 1)}`);
+          } else {
+            kept.push(frame);
+          }
+        }
+      }
+    }
+    // An ID3v1 tag, and an APEv2 tag before it, at the end of the file would
+    // still hold the old tags: leave them out of the copy.
+    if (audioEnd - audioStart >= 128 && (await readAt(handle, audioEnd - 128, 3)).toString("latin1") === "TAG") audioEnd -= 128;
+    if (audioEnd - audioStart >= 32) {
+      const footer = await readAt(handle, audioEnd - 32, 32);
+      if (footer.toString("latin1", 0, 8) === "APETAGEX") {
+        const apeSize = footer.readUInt32LE(12) + (footer.readUInt32LE(20) & 0x80000000 ? 32 : 0);
+        if (apeSize <= audioEnd - audioStart) audioEnd -= apeSize;
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+
+  const values = groupComments(edit(comments));
+  const frames = [];
+  for (const [key, list] of values) {
+    if (ID3_TEXT[key]) frames.push(id3TextFrame(ID3_TEXT[key], list, major));
+  }
+  for (const [n, t, id] of [["TRACKNUMBER", "TRACKTOTAL", "TRCK"], ["DISCNUMBER", "DISCTOTAL", "TPOS"]]) {
+    const number = values.get(n)?.[0];
+    const total = values.get(t)?.[0];
+    if (number) frames.push(id3TextFrame(id, [total ? `${number}/${total}` : number], major));
+  }
+  const recording = values.get("MUSICBRAINZ_TRACKID")?.[0];
+  if (recording) frames.push(id3Frame("UFID", Buffer.concat([Buffer.from(`${MUSICBRAINZ_UFID}\0`, "latin1"), Buffer.from(recording, "latin1")]), major));
+  const handled = new Set([...Object.keys(ID3_TEXT), "TRACKNUMBER", "TRACKTOTAL", "DISCNUMBER", "DISCTOTAL", "MUSICBRAINZ_TRACKID"]);
+  for (const [key, list] of values) {
+    if (!handled.has(key)) frames.push(id3UserFrame(freeformName(key), list, major));
+  }
+  for (const frame of kept) frames.push(id3Frame(frame.id, frame.body, major).fill(frame.flags[0], 8, 9).fill(frame.flags[1], 9, 10));
+  const body = Buffer.concat([...frames, Buffer.alloc(512)]);
+  const header = Buffer.concat([Buffer.from("ID3", "latin1"), Buffer.from([major, 0, 0]), synchsafeBytes(body.length)]);
+  await writeWithAudio(to, Buffer.concat([header, body]), from, audioStart, audioEnd);
+  return true;
+}
+
+// ---- MP4 / M4A (iTunes atoms) ----
+
+const MP4_TEXT = { TITLE: "©nam", ARTIST: "©ART", ALBUMARTIST: "aART", ALBUM: "©alb" };
+const ITUNES = "com.apple.iTunes";
+
+function mp4Box(type, ...parts) {
+  const body = Buffer.concat(parts);
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length + 8, 0);
+  head.write(type, 4, "latin1");
+  return Buffer.concat([head, body]);
+}
+
+function mp4Children(buffer, from = 0, to = buffer.length) {
+  const out = [];
+  let o = from;
+  while (o + 8 <= to) {
+    const size = buffer.readUInt32BE(o);
+    const type = buffer.toString("latin1", o + 4, o + 8);
+    if (size < 8 || o + size > to) return null;
+    out.push({ type, start: o, end: o + size, body: buffer.subarray(o + 8, o + size) });
+    o += size;
+  }
+  return o === to ? out : null;
+}
+
+function mp4Data(typeCode, payload) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(typeCode, 0);
+  return mp4Box("data", head, payload);
+}
+
+function mp4TextItem(type, values) {
+  return mp4Box(type, ...values.map((v) => mp4Data(1, Buffer.from(v, "utf8"))));
+}
+
+function mp4NumberItem(type, number, total) {
+  const payload = Buffer.alloc(type === "trkn" ? 8 : 6);
+  payload.writeUInt16BE(Math.min(65535, Number(number) || 0), 2);
+  payload.writeUInt16BE(Math.min(65535, Number(total) || 0), 4);
+  return mp4Box(type, mp4Data(0, payload));
+}
+
+function mp4FreeformItem(name, values) {
+  const full = (type, text) => mp4Box(type, Buffer.alloc(4), Buffer.from(text, "utf8"));
+  return mp4Box("----", full("mean", ITUNES), full("name", name), ...values.map((v) => mp4Data(1, Buffer.from(v, "utf8"))));
+}
+
+function mp4Values(item) {
+  return (mp4Children(item.body) ?? []).filter((c) => c.type === "data" && c.body.length >= 8).map((c) => c.body.subarray(8));
+}
+
+const MP4_HDLR = mp4Box("hdlr", Buffer.alloc(8), Buffer.from("mdir", "latin1"), Buffer.from("appl", "latin1"), Buffer.alloc(9));
+
+// Adds `delta` to every chunk offset (stco, co64) in a moov body.
+function shiftChunkOffsets(moov, delta) {
+  const walk = (from, to) => {
+    for (const box of mp4Children(moov, from, to) ?? []) {
+      if (["trak", "mdia", "minf", "stbl"].includes(box.type)) walk(box.start + 8, box.end);
+      if (box.type === "stco") {
+        const count = moov.readUInt32BE(box.start + 12);
+        for (let i = 0; i < count; i++) {
+          const at = box.start + 16 + i * 4;
+          moov.writeUInt32BE(moov.readUInt32BE(at) + delta, at);
+        }
+      }
+      if (box.type === "co64") {
+        const count = moov.readUInt32BE(box.start + 12);
+        for (let i = 0; i < count; i++) {
+          const at = box.start + 16 + i * 8;
+          moov.writeBigUInt64BE(moov.readBigUInt64BE(at) + BigInt(delta), at);
+        }
+      }
+    }
+  };
+  walk(0, moov.length);
+}
+
+export async function copyMp4WithComments(from, to, edit) {
+  const handle = await open(from, "r");
+  let top = [];
+  let fileSize;
+  let moov;
+  try {
+    ({ size: fileSize } = await handle.stat());
+    let pos = 0;
+    for (let n = 0; n < 1000 && pos + 8 <= fileSize; n++) {
+      const hdr = await readAt(handle, pos, 16);
+      let size = hdr.readUInt32BE(0);
+      const type = hdr.toString("latin1", 4, 8);
+      let headerLength = 8;
+      if (size === 1) {
+        size = Number(hdr.readBigUInt64BE(8));
+        headerLength = 16;
+      } else if (size === 0) {
+        size = fileSize - pos;
+      }
+      if (size < headerLength || pos + size > fileSize) return false;
+      top.push({ type, start: pos, end: pos + size, headerLength });
+      pos += size;
+    }
+    if (pos !== fileSize) return false;
+    const box = top.find((b) => b.type === "moov");
+    if (!box || box.headerLength !== 8 || box.end - box.start > 64 << 20) return false;
+    moov = await readAt(handle, box.start + 8, box.end - box.start - 8);
+  } finally {
+    await handle.close();
+  }
+  const moovBox = top.find((b) => b.type === "moov");
+  const children = mp4Children(moov);
+  if (!children) return false;
+
+  // moov > udta > meta (a full box) > ilst
+  const udta = children.find((c) => c.type === "udta");
+  const udtaChildren = udta ? mp4Children(udta.body) : [];
+  if (!udtaChildren) return false;
+  const meta = udtaChildren.find((c) => c.type === "meta");
+  const metaChildren = meta ? mp4Children(meta.body, 4) : [];
+  if (!metaChildren) return false;
+  const ilst = metaChildren.find((c) => c.type === "ilst");
+  const items = ilst ? mp4Children(ilst.body) : [];
+  if (!items) return false;
+
+  const comments = [];
+  const keptItems = [];
+  for (const item of items) {
+    const textKey = Object.keys(MP4_TEXT).find((k) => MP4_TEXT[k] === item.type);
+    if (textKey) {
+      for (const v of mp4Values(item)) comments.push(`${textKey}=${v.toString("utf8")}`);
+    } else if (item.type === "trkn" || item.type === "disk") {
+      const [v] = mp4Values(item);
+      const [n, t] = item.type === "trkn" ? ["TRACKNUMBER", "TRACKTOTAL"] : ["DISCNUMBER", "DISCTOTAL"];
+      if (v?.length >= 6) {
+        if (v.readUInt16BE(2)) comments.push(`${n}=${v.readUInt16BE(2)}`);
+        if (v.readUInt16BE(4)) comments.push(`${t}=${v.readUInt16BE(4)}`);
+      }
+    } else if (item.type === "----") {
+      const parts = mp4Children(item.body) ?? [];
+      const mean = parts.find((p) => p.type === "mean")?.body.toString("utf8", 4);
+      const name = parts.find((p) => p.type === "name")?.body.toString("utf8", 4);
+      if (mean === ITUNES && name) {
+        for (const v of mp4Values(item)) comments.push(`${freeformKey(name)}=${v.toString("utf8")}`);
+      } else {
+        keptItems.push(item);
+      }
+    } else {
+      keptItems.push(item);
+    }
+  }
+
+  const values = groupComments(edit(comments));
+  const newItems = [];
+  for (const [key, list] of values) if (MP4_TEXT[key]) newItems.push(mp4TextItem(MP4_TEXT[key], list));
+  for (const [n, t, type] of [["TRACKNUMBER", "TRACKTOTAL", "trkn"], ["DISCNUMBER", "DISCTOTAL", "disk"]]) {
+    const number = values.get(n)?.[0];
+    if (number) newItems.push(mp4NumberItem(type, number, values.get(t)?.[0]));
+  }
+  const handled = new Set([...Object.keys(MP4_TEXT), "TRACKNUMBER", "TRACKTOTAL", "DISCNUMBER", "DISCTOTAL"]);
+  for (const [key, list] of values) {
+    if (handled.has(key)) continue;
+    newItems.push(mp4FreeformItem(key === "MUSICBRAINZ_TRACKID" ? "MusicBrainz Track Id" : freeformName(key), list));
+  }
+  for (const item of keptItems) newItems.push(item.body.length + 8 === item.end - item.start ? Buffer.from(ilst.body.subarray(item.start, item.end)) : mp4Box(item.type, item.body));
+
+  const newIlst = mp4Box("ilst", ...newItems);
+  const metaParts = [];
+  if (!metaChildren.some((c) => c.type === "hdlr")) metaParts.push(MP4_HDLR);
+  let placed = false;
+  for (const c of metaChildren) {
+    if (c.type === "ilst") {
+      metaParts.push(newIlst);
+      placed = true;
+    } else {
+      metaParts.push(meta.body.subarray(c.start, c.end));
+    }
+  }
+  if (!placed) metaParts.push(newIlst);
+  const newMeta = mp4Box("meta", meta ? meta.body.subarray(0, 4) : Buffer.alloc(4), ...metaParts);
+  const udtaParts = [];
+  placed = false;
+  for (const c of udtaChildren) {
+    if (c.type === "meta") {
+      udtaParts.push(newMeta);
+      placed = true;
+    } else {
+      udtaParts.push(udta.body.subarray(c.start, c.end));
+    }
+  }
+  if (!placed) udtaParts.push(newMeta);
+  const newUdta = mp4Box("udta", ...udtaParts);
+  const moovParts = [];
+  placed = false;
+  for (const c of children) {
+    if (c.type === "udta") {
+      moovParts.push(newUdta);
+      placed = true;
+    } else {
+      moovParts.push(moov.subarray(c.start, c.end));
+    }
+  }
+  if (!placed) moovParts.push(newUdta);
+  const newMoov = mp4Box("moov", ...moovParts);
+
+  // When the audio comes after moov, it moves by as much as moov grew.
+  const delta = newMoov.length - (moovBox.end - moovBox.start);
+  if (delta !== 0 && top.some((b) => b.type === "mdat" && b.start > moovBox.start)) {
+    const body = newMoov.subarray(8);
+    shiftChunkOffsets(body, delta);
+  }
+  // Copy everything before moov, the new moov, then everything after it.
+  const before = moovBox.start;
+  const out = await open(to, "w");
+  try {
+    await out.close();
+  } catch {
+    // ignore
+  }
+  if (before > 0) {
+    await pipeline(createReadStream(from, { start: 0, end: before - 1 }), createWriteStream(to));
+  }
+  const append = await open(to, "a");
+  try {
+    await append.write(newMoov);
+  } finally {
+    await append.close();
+  }
+  if (moovBox.end < fileSize) {
+    await pipeline(createReadStream(from, { start: moovBox.end }), createWriteStream(to, { flags: "a" }));
+  }
+  return true;
+}
+
 // Aurral takes an album only when it can pair every file with a release
 // track by title, artist, place, and length. Rips are often tagged with other
 // wording ("Symphony No. 2 ... (Arr. for 2 Pianos) - III. Adagio" for
@@ -695,11 +1175,11 @@ export async function copyFlacWithComments(from, to, edit) {
 // up with the release track for track (as many files as tracks, in order, and
 // each length within 2 seconds of its track), return the release's place and
 // title for each file, so the copies can be tagged the way a tagger would.
-// The tags of each FLAC file, for releasePlaces.
+// The tags of each FLAC, MP3 or M4A file, for releasePlaces.
 async function fileInfos(folder, rels) {
   const infos = [];
   for (const rel of rels) {
-    const tags = path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)).catch(() => null) : null;
+    const tags = TAGGABLE.includes(path.extname(rel).toLowerCase()) ? await readInfo(path.join(folder, rel)).catch(() => null) : null;
     infos.push({ rel, tags });
   }
   return infos;
@@ -712,7 +1192,7 @@ export function releasePlaces(albumTracks, files, { claimed = false } = {}) {
     .filter((t) => t.trackNumber)
     .sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || a.trackNumber - b.trackNumber);
   if (release.length === 0 || release.length !== files.length) return null;
-  if (!files.every((f) => f.rel.toLowerCase().endsWith(".flac") && f.tags)) return null;
+  if (!files.every((f) => TAGGABLE.includes(path.extname(f.rel).toLowerCase()) && f.tags)) return null;
   const numbered = files.map((f) => ({
     ...f,
     disc: parseInt(f.tags.discnumber ?? "", 10) || 1,
@@ -781,7 +1261,7 @@ export async function releaseCredits(api, album) {
 // The version of how retagged copies are written: their tags and names. An
 // album result's id carries it, so Aurral doesn't hold an earlier version's
 // rejected copies against these.
-const COPY_SCHEME = 3;
+const COPY_SCHEME = 4;
 
 // "2-06 Title.flac": the disc, track and title Aurral reads from a file name.
 export function releaseFileName(place, rel) {
@@ -1340,7 +1820,7 @@ export default {
           await mkdir(path.dirname(to), { recursive: true });
           // A retagged copy is written fresh, never hardlinked, so the
           // import folder's file keeps its own tags.
-          if (places?.has(rel) && (await copyFlacWithComments(from, to, releaseTags(places.get(rel), album)))) {
+          if (places?.has(rel) && (await copyWithComments(from, to, releaseTags(places.get(rel), album)))) {
             copied++;
             continue;
           }

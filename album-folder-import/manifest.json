@@ -1,7 +1,7 @@
 {
   "id": "album-folder-import",
   "name": "Album Folder Import",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "api": 1,
   "description": "Imports whole albums from a folder. Choose Import from folder on an album, and Aurral fills every missing track from the matching folder at once.",
   "repository": "https://github.com/Collin12-bit/Aurral-album-import",
