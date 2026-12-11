@@ -776,6 +776,22 @@ export async function releaseCredits(api, album) {
   }
 }
 
+// The version of how retagged copies are written: their tags and names. An
+// album result's id carries it, so Aurral doesn't hold an earlier version's
+// rejected copies against these.
+const COPY_SCHEME = 3;
+
+// "2-06 Title.flac": the disc, track and title Aurral reads from a file name.
+export function releaseFileName(place, rel) {
+  const title = String(place.title ?? path.basename(rel, path.extname(rel)))
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 150)
+    .replace(/[. ]+$/, "");
+  return `${place.disc}-${String(place.track).padStart(2, "0")} ${title || "Track"}${path.extname(rel).toLowerCase()}`;
+}
+
 function releaseTags(place, album) {
   return (comments) => {
     const keyOf = (c) => c.slice(0, c.indexOf("=")).toUpperCase();
@@ -1206,9 +1222,9 @@ export default {
         const tagged =
           plan.parts.length === 1 &&
           releasePlaces(album?.tracks, await fileInfos(plan.parts[0].dir, plan.parts[0].files ?? []));
-        // With Aurral's API the copies also carry each track's own credit.
-        const scheme = api && album?.releaseGroupMbid && album?.releaseMbid ? ";credits" : "";
-        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"}${scheme}` : id });
+        // COPY_SCHEME changes whenever the copies are written differently.
+        const credits = api && album?.releaseGroupMbid && album?.releaseMbid ? ";credits" : "";
+        offers.push({ plan, id: tagged ? `${id}#release=${album?.releaseMbid ?? "tagged"};copies=${COPY_SCHEME}${credits}` : id });
       }
       return offers.map(({ plan, id }) => ({
         id,
@@ -1250,7 +1266,9 @@ export default {
         }
         for (const rel of wanted) {
           const from = path.join(folder, rel);
-          const to = path.join(into, rel);
+          // Aurral also reads a title from the file name, so a retagged copy
+          // is named for its place and title on the release.
+          const to = path.join(into, places?.has(rel) ? releaseFileName(places.get(rel), rel) : rel);
           if (!inside(folder, from)) continue;
           await mkdir(path.dirname(to), { recursive: true });
           // A retagged copy is written fresh, never hardlinked, so the

@@ -173,10 +173,10 @@ test("numbers a one-disc download as the release's discs", async () => {
     tracks: names.map((title, i) => ({ title, discNumber: i < 2 ? 1 : 2, trackNumber: i < 2 ? i + 1 : i - 1, durationMs: lengths[i] * 1000 })),
   };
   const [best] = await searchAlbum(album);
-  assert.ok(best.id.endsWith("#release=tagged"), "retagged copies are offered under an id of their own");
+  assert.ok(best.id.endsWith("#release=tagged;copies=3"), "retagged copies are offered under an id of their own");
   const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
   await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
-  const third = await readInfo(path.join(directory, "03 Beta One.flac"));
+  const third = await readInfo(path.join(directory, "2-01 Beta One.flac"));
   assert.equal(third.discnumber, "2");
   assert.equal(third.tracknumber, "1");
   assert.equal(third.title, "Beta One");
@@ -209,7 +209,7 @@ test("tags copies with the release's titles and the album's artist", async () =>
   const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
   const result = { id: "x", title: album.title, artist: album.artist, data: { parts: [{ dir: path.join(root, "Two Pianos"), files: null }] } };
   await plugin.downloadSource.downloadAlbum({ settings, result, album, directory });
-  const first = await readInfo(path.join(directory, `01. ${files[0]}.flac`));
+  const first = await readInfo(path.join(directory, "1-01 Symphony no. 2 in E minor, op. 27 3. Adagio.flac"));
   assert.equal(first.title, "Symphony no. 2 in E minor, op. 27: 3. Adagio");
   assert.equal(first.artist, "Rachmaninoff");
   assert.equal(first.album, "Rachmaninoff for Two");
@@ -237,7 +237,7 @@ test("tags copies with the release's titles and the album's artist", async () =>
   } finally {
     globalThis.fetch = realFetch;
   }
-  const second = await readInfo(path.join(credited, `02. ${files[1]}.flac`));
+  const second = await readInfo(path.join(credited, "1-02 Suite no. 2 for 2 Pianos, op. 17 1. Introduction. Alla marcia.flac"));
   assert.equal(second.artist, "Other Composer");
   assert.equal(second.albumartist, "Rachmaninoff");
   assert.equal(second.musicbrainz_trackid, "rec-2");
