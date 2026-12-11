@@ -592,6 +592,27 @@ function cleanFolderName(name) {
 // artist; Aurral checks a file's artist against the album's, so it would turn
 // the file down. Returns false, copying nothing, when `from` isn't a FLAC file.
 export async function copyWithArtist(from, to, artist) {
+  return copyFlacWithComments(from, to, (comments) => {
+    const keyOf = (comment) => comment.slice(0, comment.indexOf("=")).toUpperCase();
+    const valueOf = (comment) => comment.slice(comment.indexOf("=") + 1);
+    const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
+    const credited = comments.filter((c) => ["ARTIST", "ALBUMARTIST"].includes(keyOf(c))).map(valueOf);
+    const kept = comments.filter((c) => !["ARTIST", "ALBUMARTIST"].includes(keyOf(c)));
+    for (const name of credited) {
+      if (name !== artist && !performers.has(name)) {
+        performers.add(name);
+        kept.push(`PERFORMER=${name}`);
+      }
+    }
+    kept.push(`ARTIST=${artist}`, `ALBUMARTIST=${artist}`);
+    return kept;
+  });
+}
+
+// Copies a FLAC file with its Vorbis comments changed by `edit`, which gets
+// and returns the comments as "KEY=value" strings. The audio is copied as is.
+// Returns false, copying nothing, when `from` isn't a plain FLAC file.
+export async function copyFlacWithComments(from, to, edit) {
   const handle = await open(from, "r");
   const blocks = [];
   let audioStart = 0;
@@ -632,18 +653,7 @@ export async function copyWithArtist(from, to, artist) {
       o += 4 + length;
     }
   }
-  const keyOf = (comment) => comment.slice(0, comment.indexOf("=")).toUpperCase();
-  const valueOf = (comment) => comment.slice(comment.indexOf("=") + 1);
-  const performers = new Set(comments.filter((c) => keyOf(c) === "PERFORMER").map(valueOf));
-  const credited = comments.filter((c) => ["ARTIST", "ALBUMARTIST"].includes(keyOf(c))).map(valueOf);
-  comments = comments.filter((c) => !["ARTIST", "ALBUMARTIST"].includes(keyOf(c)));
-  for (const name of credited) {
-    if (name !== artist && !performers.has(name)) {
-      performers.add(name);
-      comments.push(`PERFORMER=${name}`);
-    }
-  }
-  comments.push(`ARTIST=${artist}`, `ALBUMARTIST=${artist}`);
+  comments = edit(comments);
 
   const parts = [];
   const u32 = (n) => {
@@ -675,6 +685,53 @@ export async function copyWithArtist(from, to, artist) {
   }
   await pipeline(createReadStream(from, { start: audioStart }), createWriteStream(to, { flags: "a" }));
   return true;
+}
+
+// Digital downloads of a multi-disc album often number every track on one
+// disc, 1 to N. Aurral pairs files with the release by disc and track, so it
+// would find nothing for the second disc. When the files run 1..N with no other
+// disc, N is the release's track count, and each length agrees with the release
+// track at that place, return the release's disc and track for each file.
+export function discRenumbering(albumTracks, files) {
+  const release = [...(albumTracks ?? [])]
+    .filter((t) => t.trackNumber)
+    .sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || a.trackNumber - b.trackNumber);
+  const discs = new Set(release.map((t) => t.discNumber ?? 1));
+  if (discs.size < 2 || release.length !== files.length) return null;
+  if (!files.every((f) => f.rel.toLowerCase().endsWith(".flac") && f.tags)) return null;
+  if (files.some((f) => (parseInt(f.tags.discnumber ?? "1", 10) || 1) !== 1)) return null;
+  const numbered = files.map((f) => ({ ...f, number: parseInt(f.tags.tracknumber ?? "", 10) }));
+  const order = numbered.sort((a, b) => a.number - b.number);
+  if (!order.every((f, i) => f.number === i + 1)) return null;
+  let timed = 0;
+  for (let i = 0; i < order.length; i++) {
+    const want = release[i].durationMs;
+    const have = order[i].tags.ms;
+    if (want && have) {
+      if (Math.abs(want - have) > 3000) return null;
+      timed++;
+    }
+  }
+  if (timed < order.length * 0.8) return null;
+  const perDisc = {};
+  for (const t of release) perDisc[t.discNumber ?? 1] = (perDisc[t.discNumber ?? 1] ?? 0) + 1;
+  return new Map(
+    order.map((f, i) => {
+      const disc = release[i].discNumber ?? 1;
+      return [f.rel, { disc, track: release[i].trackNumber, tracks: perDisc[disc], discs: discs.size }];
+    }),
+  );
+}
+
+const NUMBER_KEYS = ["DISCNUMBER", "TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS", "DISCTOTAL", "TOTALDISCS"];
+function renumber(place) {
+  return (comments) => [
+    ...comments.filter((c) => !NUMBER_KEYS.includes(c.slice(0, c.indexOf("=")).toUpperCase())),
+    `DISCNUMBER=${place.disc}`,
+    `TRACKNUMBER=${place.track}`,
+    `TRACKTOTAL=${place.tracks}`,
+    `DISCTOTAL=${place.discs}`,
+  ];
 }
 
 function clock(ms) {
@@ -1059,7 +1116,7 @@ export default {
       }));
     },
 
-    async downloadAlbum({ settings, result, directory }) {
+    async downloadAlbum({ settings, result, album, directory }) {
       const root = await importRoot(settings);
       // Older results carried one folder: take all its files.
       const parts = result?.data?.parts ?? [{ dir: result?.data?.folder, files: null }];
@@ -1076,11 +1133,26 @@ export default {
         if (wanted.length === 0) throw new Error(`${folder} has none of the album's audio files any more.`);
         // Keep each disc in its own folder so Aurral can tell the discs apart.
         const into = several ? path.join(directory, path.basename(folder)) : directory;
+        const infos = [];
+        for (const rel of wanted) {
+          infos.push({ rel, tags: path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)) : null });
+        }
+        const places = several ? null : discRenumbering(album?.tracks, infos);
+        if (places) {
+          const discs = [...new Set([...places.values()].map((p) => p.disc))].length;
+          console.log(`${path.basename(folder)} numbers its ${wanted.length} tracks as one disc; numbering the copies as the release's ${discs} discs`);
+        }
         for (const rel of wanted) {
           const from = path.join(folder, rel);
           const to = path.join(into, rel);
           if (!inside(folder, from)) continue;
           await mkdir(path.dirname(to), { recursive: true });
+          // A renumbered copy is written fresh, never hardlinked, so the
+          // import folder's file keeps its own tags.
+          if (places?.has(rel) && (await copyFlacWithComments(from, to, renumber(places.get(rel))))) {
+            copied++;
+            continue;
+          }
           if (settings.hardlink) {
             try {
               await link(from, to);
@@ -1093,13 +1165,13 @@ export default {
           await copyFile(from, to);
           copied++;
         }
-        for (const rel of wanted) {
-          const tags = path.extname(rel).toLowerCase() === ".flac" ? await readInfo(path.join(folder, rel)) : null;
+        for (const { rel, tags } of infos) {
           if (tags) {
             console.log(
               `${path.basename(folder)}/${rel}: ${clock(tags.ms)}, disc ${tags.discnumber ?? "-"}, track ${tags.tracknumber ?? "-"}, ` +
                 `title "${tags.title ?? "-"}", album "${tags.album ?? "-"}", album artist "${tags.albumartist ?? tags.artist ?? "-"}"` +
-                (tags.musicbrainz_albumid ? `, release ${tags.musicbrainz_albumid}` : ""),
+                (tags.musicbrainz_albumid ? `, release ${tags.musicbrainz_albumid}` : "") +
+                (places?.has(rel) ? `; copy numbered disc ${places.get(rel).disc}, track ${places.get(rel).track}` : ""),
             );
           }
         }

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess } from "../album-folder-import/index.js";
+import plugin, { findAlbumFolders, parseFileName, readInfo, folderGuess, discRenumbering } from "../album-folder-import/index.js";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "afi-test-"));
 const settings = { importFolder: root };
@@ -159,4 +159,33 @@ test("Test names the folders it found", async () => {
   const { message } = await plugin.test({ settings });
   assert.match(message, /Found \d+ album folders/);
   assert.match(message, /Marvin Sapp\/Here I Am \(2010\)/);
+});
+
+test("numbers a one-disc download as the release's discs", async () => {
+  const names = ["Alpha One", "Alpha Two", "Beta One", "Beta Two", "Beta Three"];
+  const lengths = [3, 4, 5, 6, 7];
+  names.forEach((t, i) =>
+    put(`Evocations Box/${String(i + 1).padStart(2, "0")} ${t}.flac`, flac({ TITLE: t, ARTIST: "Pianist", ALBUM: "Evocations Box", TRACKNUMBER: `${i + 1}/5` }, lengths[i])),
+  );
+  const album = {
+    artist: "Pianist",
+    title: "Evocations Box",
+    tracks: names.map((title, i) => ({ title, discNumber: i < 2 ? 1 : 2, trackNumber: i < 2 ? i + 1 : i - 1, durationMs: lengths[i] * 1000 })),
+  };
+  const [best] = await searchAlbum(album);
+  const directory = mkdtempSync(path.join(os.tmpdir(), "afi-out-"));
+  await plugin.downloadSource.downloadAlbum({ settings, result: best, album, directory });
+  const third = await readInfo(path.join(directory, "03 Beta One.flac"));
+  assert.equal(third.discnumber, "2");
+  assert.equal(third.tracknumber, "1");
+  assert.equal(third.title, "Beta One");
+  assert.equal(third.ms, 5000);
+  const source = await readInfo(path.join(root, "Evocations Box/03 Beta One.flac"));
+  assert.equal(source.tracknumber, "3/5", "the import folder's file is unchanged");
+
+  // A length that disagrees means the files aren't this release: leave them.
+  const off = album.tracks.map((t, i) => (i === 4 ? { ...t, durationMs: 60000 } : t));
+  const files = await Promise.all(names.map(async (t, i) => ({ rel: `${String(i + 1).padStart(2, "0")} ${t}.flac`, tags: await readInfo(path.join(root, `Evocations Box/${String(i + 1).padStart(2, "0")} ${t}.flac`)) })));
+  assert.equal(discRenumbering(off, files), null);
+  assert.equal(discRenumbering(album.tracks, files).get("05 Beta Three.flac").track, 3);
 });
