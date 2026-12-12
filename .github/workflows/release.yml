@@ -1,0 +1,68 @@
+# Publishes a GitHub release for the version in the plugin's manifest.json,
+# tagged v<version>, whenever that version has none yet. Aurral installs and
+# updates plugins from a repo's latest release, using its first .zip asset.
+#
+# To release: bump "version" in album-folder-import/manifest.json, add its
+# section to CHANGELOG.md, and push to main. It can also be run by hand from
+# the Actions tab.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [album-folder-import/manifest.json, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(jq -r .version album-folder-import/manifest.json)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, nothing to do"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v6
+        if: steps.version.outputs.exists != 'true'
+        with:
+          node-version: 24
+
+      - name: Test
+        if: steps.version.outputs.exists != 'true'
+        run: |
+          node --check album-folder-import/index.js
+          node --test test/plugin.test.mjs
+
+      - name: Build the plugin zip
+        if: steps.version.outputs.exists != 'true'
+        run: cd album-folder-import && zip -r ../album-folder-import.zip manifest.json index.js
+
+      - name: Publish the release
+        if: steps.version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # The version's section of CHANGELOG.md, if it has one, is the
+          # release notes; otherwise GitHub writes them from the commits.
+          version="${TAG#v}"
+          awk -v v="$version" '
+            /^## / { inside = (index($0, "## " v " ") == 1 || $0 == "## " v); next }
+            inside' CHANGELOG.md > notes.md 2>/dev/null || true
+          if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          gh release create "$TAG" album-folder-import.zip \
+            --target "$GITHUB_SHA" \
+            --title "Album Folder Import $version" \
+            "${notes[@]}"
